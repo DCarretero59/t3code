@@ -635,6 +635,11 @@ describe("CopilotAdapter", () => {
               yield* thread.turn("Continue");
               const { sessionId, options } = copilot.session;
               assert.equal(sessionId, first.sessionId);
+              assert.isTrue(
+                copilot.session.history.some(
+                  (event) => event.type === "user.message" && event.data.content === "Hello",
+                ),
+              );
               if (typeof value === "boolean") {
                 assert.deepEqual(options.tools?.programmaticToolCalling, { enabled: value });
               } else {
