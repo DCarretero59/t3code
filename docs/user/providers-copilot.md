@@ -11,6 +11,8 @@ Run the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-
 - **Token**: To use another account for one instance, add `COPILOT_GITHUB_TOKEN` in that instance's **Environment** settings. It overrides the saved login. T3 Code ignores GitHub tokens inherited from the server process.
 - **Repository accounts**: The [GitHub account you choose for a repository](./source-control.md) never changes the account Copilot runs on. An instance with its own `COPILOT_GITHUB_TOKEN` also gives the repository's account to `gh`; other instances leave `gh` on its own login.
 
+**System prompt override** replaces Copilot’s default chat instructions for this provider instance. Leave it blank to keep Copilot’s tool and agent guidance. T3 Code still supplies its runtime instructions and enforces your permission settings.
+
 ## Models and context window
 
 - **Models**: Listed from your Copilot account. **Auto** lets Copilot choose, and offers a **Tier** when your plan has more than one. Models your organization has turned off are hidden.
@@ -43,6 +45,9 @@ If your company manages Copilot, its [managed settings](https://docs.github.com/
 - **Fork, rewind, and `/compact`** are supported.
 - **Stop and resume**: **Resume** continues a stopped turn where it left off. Interrupting with a new message leaves background commands and agents running.
 - **Skills and commands**: Copilot's own skills appear in the composer's `$` menu. `/review`, `/security-review`, `/research`, `/rubber-duck`, and `/init` work as they do in the Copilot CLI.
+- **Scheduled prompts**: Use `/every 30m Check the build` for a recurring prompt or `/after 10m Check the build` for a single reminder. These run only while the Copilot session is live. Use T3 Code’s scheduler for work that must survive a restart.
+- **Session commands**: Use `/context`, `/usage`, `/env`, and `/list-dirs` to inspect the current session. Copilot also handles `/plan`, `/chronicle`, and `/blame`.
+- **Programmatic tool calling**: T3 Code passes through Copilot’s setting when the CLI exposes it. Runtime 1.0.129 supports this setting. Older runtimes such as 1.0.117 omit it. Check the runtime behind your configured binary if the CLI reports a different version.
 - **MCP servers**: Copilot loads the servers from its own config. If one needs you to sign in, T3 Code shows a sign-in link.
 - **Images**: Images Copilot generates appear in its reply.
 - **Text generation**: Copilot can write thread titles, commit messages, and PR descriptions. Each one counts against your Copilot plan.

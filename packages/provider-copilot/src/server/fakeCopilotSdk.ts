@@ -9,6 +9,7 @@ import {
   CopilotSdk,
   CopilotSdkError,
   type CopilotClientHandle,
+  type CopilotCommandResult,
   type CopilotEvent,
   type CopilotMessageOptions,
   type CopilotSessionHandle,
@@ -29,6 +30,12 @@ export class FakeCopilotSession {
   tasks: ReadonlyArray<CopilotTask> = [];
   todos: ReadonlyArray<CopilotTodo> = [];
   skills: Readonly<Record<string, string>> = {};
+  commands: ReadonlyArray<string> = [];
+  commandResults: Readonly<Record<string, CopilotCommandResult>> = {};
+  onInvokeCommand?: (
+    name: string,
+    input: string,
+  ) => CopilotCommandResult | undefined | Promise<CopilotCommandResult | undefined>;
   disconnected = false;
   canCancelTask = true;
   readonly sessionId: string;
@@ -155,8 +162,15 @@ export class FakeCopilotSession {
         return true;
       },
       abortCompaction: () => call("abortCompaction"),
-      commandNames: async () => Object.keys(this.skills),
-      commandPrompt: async (name) => this.skills[name],
+      commandNames: async () => [...Object.keys(this.skills), ...this.commands],
+      invokeCommand: async (name, input) => {
+        await call(`invokeCommand:${name}`);
+        if (this.onInvokeCommand !== undefined) return this.onInvokeCommand(name, input);
+        const mapped = this.commandResults[name];
+        if (mapped !== undefined) return mapped;
+        const skill = this.skills[name];
+        return skill === undefined ? undefined : { kind: "agent-prompt", prompt: skill };
+      },
     };
   }
 }

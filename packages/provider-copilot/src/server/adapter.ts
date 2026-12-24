@@ -69,7 +69,10 @@ import {
 } from "./requests.ts";
 import {
   acceptAssistedApproval,
+  COPILOT_COMMAND_ALIASES,
+  COPILOT_DIRECT_COMMANDS,
   COPILOT_PROVIDER,
+  COPILOT_SCHEDULE_COMMANDS,
   copilotCall,
   copilotRetryReason,
   CopilotSdk,
@@ -401,8 +404,25 @@ const modelKey = (selection: ModelSelection) =>
     copilotAutoTier(selection),
   ]);
 
+const SCHEDULE_SCOPE_NOTE =
+  "Note: Copilot schedules only fire while this session stays live. Use T3's schedule_task for persistent schedules.";
+
+type ExpandedCommand =
+  | {
+      readonly kind: "send";
+      readonly text: string;
+      readonly mode?: "interactive" | "plan" | undefined;
+      readonly notice?: string | undefined;
+    }
+  | {
+      readonly kind: "handled";
+      readonly text: string;
+      readonly level: "info" | "warning";
+      readonly mode?: "interactive" | "plan" | undefined;
+    };
+
 /**
- * A skill or one of Copilot's commands is a prompt only its runtime can write out, so it is asked to.
+ * A skill or one of Copilot's commands is a prompt or action only its runtime can resolve, so it is asked to.
  * T3 composers insert `$name`; `/name` is Copilot's own form and counts only at the start.
  */
 const expandCommands = Effect.fnUntraced(function* (session: CopilotSessionHandle, text: string) {
@@ -410,25 +430,97 @@ const expandCommands = Effect.fnUntraced(function* (session: CopilotSessionHandl
   const mentioned = new Set(
     Array.from(text.matchAll(SKILL_MENTION_PATTERN), (match) => match[2] ?? ""),
   );
-  if (command === null && mentioned.size === 0) return text;
+  if (command === null && mentioned.size === 0)
+    return { kind: "send", text } satisfies ExpandedCommand;
   const known = new Set(
     yield* copilotCall("commands.list", () => session.commandNames()).pipe(
       Effect.orElseSucceed((): ReadonlyArray<string> => []),
     ),
   );
-  const commandPrompt = (name: string, input: string) =>
-    copilotCall("commands.invoke", () => session.commandPrompt(name, input)).pipe(
-      Effect.orElseSucceed(() => undefined),
-    );
-  const invoked = command?.[1];
+  const invoke = (name: string, input: string) =>
+    copilotCall("commands.invoke", () => session.invokeCommand(name, input));
+  const rawInvoked = command?.[1];
+  const invoked =
+    rawInvoked === undefined ? undefined : (COPILOT_COMMAND_ALIASES[rawInvoked] ?? rawInvoked);
+  if (invoked !== undefined && COPILOT_DIRECT_COMMANDS.has(invoked) && !known.has(invoked)) {
+    return {
+      kind: "handled",
+      text: `Copilot did not list /${invoked} for this session.`,
+      level: "warning",
+    } satisfies ExpandedCommand;
+  }
   if (invoked !== undefined && known.has(invoked)) {
-    return (yield* commandPrompt(invoked, command?.[2] ?? "")) ?? text;
+    const result = yield* invoke(invoked, command?.[2] ?? "").pipe(
+      Effect.match({
+        onFailure: (cause): ExpandedCommand | undefined =>
+          COPILOT_DIRECT_COMMANDS.has(invoked)
+            ? {
+                kind: "handled",
+                text: errorText(cause.cause) || errorText(cause) || `Failed to run /${invoked}.`,
+                level: "warning",
+              }
+            : undefined,
+        onSuccess: (resolved): ExpandedCommand | undefined => {
+          if (resolved === undefined) return undefined;
+          switch (resolved.kind) {
+            case "agent-prompt":
+              return {
+                kind: "send",
+                text: resolved.prompt,
+                ...(resolved.mode === undefined ? {} : { mode: resolved.mode }),
+                ...(resolved.notice === undefined ? {} : { notice: resolved.notice }),
+              };
+            case "text":
+              return {
+                kind: "handled",
+                text: COPILOT_SCHEDULE_COMMANDS.has(invoked)
+                  ? `${resolved.text}\n${SCHEDULE_SCOPE_NOTE}`
+                  : resolved.text,
+                level: "info",
+              };
+            case "completed":
+              return {
+                kind: "handled",
+                text:
+                  resolved.message ??
+                  (resolved.mode !== undefined
+                    ? `Switched to ${resolved.mode} mode.`
+                    : `/${invoked} completed.`),
+                level: "info",
+                ...(resolved.mode === undefined ? {} : { mode: resolved.mode }),
+              };
+            case "select-subcommand": {
+              const options = resolved.options.map(
+                (option) => `- /${resolved.command} ${option.name}: ${option.description}`,
+              );
+              return {
+                kind: "handled",
+                text:
+                  options.length === 0
+                    ? `Choose a subcommand for /${resolved.command}.`
+                    : `Choose a subcommand for /${resolved.command}:\n${options.join("\n")}`,
+                level: "info",
+              };
+            }
+          }
+        },
+      }),
+    );
+    if (result !== undefined) return result;
+    return { kind: "send", text } satisfies ExpandedCommand;
   }
   const prompts = yield* Effect.forEach(
-    [...mentioned].filter((name) => known.has(name)),
-    (name) => commandPrompt(name, ""),
+    [...mentioned].filter((name) => known.has(name) && !COPILOT_DIRECT_COMMANDS.has(name)),
+    (name) =>
+      invoke(name, "").pipe(
+        Effect.map((resolved) => (resolved?.kind === "agent-prompt" ? resolved.prompt : undefined)),
+        Effect.orElseSucceed(() => undefined),
+      ),
   );
-  return [text, ...prompts.filter((prompt) => prompt !== undefined)].join("\n\n");
+  return {
+    kind: "send",
+    text: [text, ...prompts.filter((prompt) => prompt !== undefined)].join("\n\n"),
+  } satisfies ExpandedCommand;
 });
 
 // Continuations and manual compactions have a stored event instead of a user prompt.
@@ -448,6 +540,7 @@ const MODEL_OUTPUT_EVENTS: ReadonlySet<CopilotEvent["type"]> = new Set(
 );
 
 export interface CopilotAdapterOptions {
+  readonly systemPromptOverride?: string | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string;
   readonly environment: NodeJS.ProcessEnv;
@@ -1371,6 +1464,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const clientTurnId = event.type === "user.message" ? event.data.clientTurnId : undefined;
         if (clientTurnId !== undefined && state.droppedSteers.delete(clientTurnId)) {
           // T3 has already sent this message again, as a turn of its own.
+          if (state.turn?.prompted) return;
           const { session } = state;
           state.discarding = true;
           if (session !== null && state.turn === null) {
@@ -1586,7 +1680,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           clientName: "t3-code",
           workingDirectory: config.cwd,
           enableConfigDiscovery: true,
-          systemMessage: { mode: "append", content: config.systemMessage },
+          systemMessage: {
+            mode: options.systemPromptOverride ? "replace" : "append",
+            content: config.systemMessage,
+          },
           inference: copilotInference(selection),
           events: {
             streaming: true,
@@ -1771,7 +1868,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           state: { memory: { enabled: config.user.memory } },
           tools: {
             imageGeneration: { enabled: config.user.imageGeneration },
-            programmaticToolCalling: { enabled: config.user.programmaticToolCalling },
+            ...(config.user.programmaticToolCalling === undefined
+              ? {}
+              : { programmaticToolCalling: { enabled: config.user.programmaticToolCalling } }),
             // It starts whatever command the project's `.github/lsp.json` names.
             ...(config.trusted ? {} : { excludedTools: ["lsp"] }),
           },
@@ -1809,6 +1908,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             yield* copilotCall("user.settings.get", () => client.settings()),
           ),
           systemMessage: [
+            options.systemPromptOverride,
             t3OrchestrationSystemPrompt(
               mcp !== undefined,
               mcp?.capabilities?.has("device") === true,
@@ -2035,7 +2135,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         session: CopilotSessionHandle,
         message: ProviderAdapter.ProviderAdapterTurnMessage,
       ) {
-        const text = yield* expandCommands(session, message.text);
+        const expanded = yield* expandCommands(session, message.text);
+        if (expanded.kind === "handled") return expanded;
+        const { text } = expanded;
         const prompt = yield* providerMessageTextWithAttachmentPaths({
           text,
           attachments: message.attachments,
@@ -2056,10 +2158,15 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           return yield* protocolError("A GitHub Copilot turn needs text or attachments");
         }
         return {
-          prompt,
-          ...(text === message.text ? {} : { displayPrompt: message.text }),
-          ...(attachments.length === 0 ? {} : { attachments }),
-        } satisfies CopilotMessageOptions;
+          kind: "send" as const,
+          message: {
+            prompt,
+            ...(text === message.text ? {} : { displayPrompt: message.text }),
+            ...(attachments.length === 0 ? {} : { attachments }),
+          } satisfies CopilotMessageOptions,
+          ...(expanded.mode === undefined ? {} : { mode: expanded.mode }),
+          ...(expanded.notice === undefined ? {} : { notice: expanded.notice }),
+        };
       });
 
       /** A request to a dead runtime fails at once, and only a new session can replace it. */
@@ -2085,13 +2192,21 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const adopts =
           !compacting && message.createdBy === "agent" && message.creationSource === "provider";
         yield* applySettings(state, session, turnInput.modelSelection, turnInput.runtimePolicy);
-        const prompt =
+        const resolved =
           adopts || compacting
             ? undefined
             : yield* resolveMessage(
                 session,
                 turnInput.resume === true ? { ...message, text: RESUME_PROMPT } : message,
               );
+        const nextMode = resolved?.mode;
+        if (nextMode !== undefined && state.applied.agentMode !== nextMode) {
+          state.applied.agentMode = "";
+          yield* copilotCall("mode.set", () => session.setAgentMode(nextMode));
+          state.applied.agentMode = nextMode;
+        }
+        const prompt = resolved?.kind === "send" ? resolved.message : undefined;
+        const handledCommand = resolved?.kind === "handled" ? resolved : undefined;
         const { wake } = state;
         // Only stored events can be rewound to, so an ephemeral one cannot name the turn.
         const wakeEvent = wake?.held.find(
@@ -2162,6 +2277,19 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           status: "active",
         };
         yield* publishThread(state);
+        if (resolved?.kind === "send" && resolved.notice !== undefined) {
+          yield* projection.emitNotice(turn.lane, "command-notice", resolved.notice, "info");
+        }
+        if (handledCommand !== undefined) {
+          yield* projection.emitNotice(
+            turn.lane,
+            "command",
+            handledCommand.text,
+            handledCommand.level,
+          );
+          yield* settleTurn(state, turn);
+          return;
+        }
         if (compacting) {
           yield* copilotCall("history.compact", () => session.compact()).pipe(
             Effect.match({
@@ -2405,6 +2533,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 const turn = state?.turn;
                 const session = state?.session;
                 if (
+                  state == null ||
                   turn == null ||
                   session == null ||
                   turn.providerTurnId !== steer.providerTurnId ||
@@ -2418,10 +2547,40 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                   });
                 }
                 const { messageId } = steer.message;
-                const prompt = yield* resolveMessage(session, steer.message);
+                const resolved = yield* resolveMessage(session, steer.message);
+                const nextMode = resolved.mode;
+                if (nextMode !== undefined && state.applied.agentMode !== nextMode) {
+                  state.applied.agentMode = "";
+                  yield* copilotCall("mode.set", () => session.setAgentMode(nextMode));
+                  state.applied.agentMode = nextMode;
+                }
+                if (resolved.kind === "handled") {
+                  yield* projection.emitNotice(
+                    turn.lane,
+                    `command:${messageId}`,
+                    resolved.text,
+                    resolved.level,
+                  );
+                  return yield* emit({
+                    type: "steer.updated",
+                    driver: COPILOT_PROVIDER,
+                    threadId: turn.input.threadId,
+                    runId: turn.input.runId,
+                    messageId,
+                    status: "completed",
+                  });
+                }
+                if (resolved.notice !== undefined) {
+                  yield* projection.emitNotice(
+                    turn.lane,
+                    `command-notice:${messageId}`,
+                    resolved.notice,
+                    "info",
+                  );
+                }
                 turn.unreadSteers.add(messageId);
                 yield* copilotCall("session.steer", () =>
-                  session.send({ ...prompt, mode: "immediate", clientTurnId: messageId }),
+                  session.send({ ...resolved.message, mode: "immediate", clientTurnId: messageId }),
                 ).pipe(
                   Effect.onError(() => Effect.sync(() => turn.unreadSteers.delete(messageId))),
                 );

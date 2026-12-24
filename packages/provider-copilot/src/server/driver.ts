@@ -122,6 +122,7 @@ export const CopilotDriver: ProviderDriver<CopilotSettings, CopilotDriverEnv> = 
           instanceId,
           binaryPath: settings.binaryPath,
           environment: processEnv,
+          systemPromptOverride: settings.systemPromptOverride?.trim() || undefined,
           getModels: () => models,
         }),
     });

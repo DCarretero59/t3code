@@ -595,6 +595,56 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect("finishes the active turn when a cancelled steer is echoed after its prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({
+            onSend: (session, message) => {
+              if (message.prompt === "Work") session.readPrompt(message);
+            },
+          });
+          const first = yield* thread.startTurn("Work");
+          const messageId = yield* first.steer("Also this");
+          yield* first.interrupt();
+          yield* first.awaitTerminal();
+          copilot.onSend = (session, message) => {
+            session.readPrompt(message);
+            session.emit("user.message", { content: "Also this", clientTurnId: messageId });
+            session.say("Current answer");
+            session.idle();
+          };
+          const { turn, terminal } = yield* thread.turn("Next");
+          assert.equal(terminal.status, "completed");
+          assert.equal(harness.assistantText(turn), "Current answer");
+        }),
+      ),
+    );
+
+    it.effect(
+      "omits unsupported programmatic tool calling and preserves explicit settings on resume",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread } = yield* open({});
+            yield* thread.turn("Hello");
+            const first = copilot.session;
+            assert.notProperty(first.options.tools, "programmaticToolCalling");
+
+            for (const value of [true, false, "false"]) {
+              copilot.settings = { programmaticToolCalling: { value, default: false } };
+              yield* thread.turn("Continue");
+              const { sessionId, options } = copilot.session;
+              assert.equal(sessionId, first.sessionId);
+              if (typeof value === "boolean") {
+                assert.deepEqual(options.tools?.programmaticToolCalling, { enabled: value });
+              } else {
+                assert.notProperty(options.tools, "programmaticToolCalling");
+              }
+            }
+          }),
+        ),
+    );
+
     it.effect("keeps a turn whose error Copilot recovered from", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -630,6 +680,177 @@ describe("CopilotAdapter", () => {
           assert.include(sent[1]?.prompt, "REVIEW INSTRUCTIONS");
           assert.equal(sent[1]?.displayPrompt, "Please $review this");
           assert.equal(sent[2]?.prompt, "Pay $unknown nothing");
+        }),
+      ),
+    );
+
+    it.effect("does not send an unsupported schedule to the model", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, thread } = yield* open({
+            onSend: () => assert.fail("unexpected prompt"),
+          });
+          const { turn } = yield* thread.turn("/every 1h review");
+          assert.isTrue(
+            harness
+              .turnItems(turn)
+              .some((item) => item.type === "system_notice" && item.level === "warning"),
+          );
+        }),
+      ),
+    );
+
+    it.effect("handles /every, /loop alias, and /after without sending an LLM prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sent: Array<CopilotMessageOptions> = [];
+          const invoked: Array<{ readonly name: string; readonly input: string }> = [];
+          const { copilot, harness, thread } = yield* open({
+            onSend: (session, message) => {
+              sent.push(message);
+              session.reply(message, "ok");
+            },
+          });
+          yield* thread.turn("warmup");
+          copilot.session.commands = ["every", "after"];
+          copilot.session.onInvokeCommand = (name, input) => {
+            invoked.push({ name, input });
+            return {
+              kind: "text",
+              text: `Scheduled #1 ${name} ${input}`,
+            };
+          };
+
+          const everyTurn = yield* thread.turn("/every 5m check status");
+          const loopTurn = yield* thread.turn("/loop 10m ping");
+          const afterTurn = yield* thread.turn("/after 30s remind me");
+
+          assert.equal(sent.length, 1);
+          assert.deepEqual(invoked, [
+            { name: "every", input: "5m check status" },
+            { name: "every", input: "10m ping" },
+            { name: "after", input: "30s remind me" },
+          ]);
+          for (const { turn, terminal } of [everyTurn, loopTurn, afterTurn]) {
+            assert.equal(terminal.status, "completed");
+            const notices = harness.turnItems(turn).filter((item) => item.type === "system_notice");
+            assert.equal(notices.length, 1);
+            assert.equal(notices[0]?.level, "info");
+            assert.include(notices[0]?.message, "session stays live");
+          }
+        }),
+      ),
+    );
+
+    it.effect(
+      "reports native /every validation errors as warning notices without sending raw text",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const sent: Array<CopilotMessageOptions> = [];
+            const { copilot, harness, thread } = yield* open({
+              onSend: (session, message) => {
+                sent.push(message);
+                session.reply(message, "ok");
+              },
+            });
+            yield* thread.turn("warmup");
+            copilot.session.commands = ["every"];
+            copilot.session.onInvokeCommand = async () => {
+              throw new Error(
+                'Could not parse the schedule. Start with a duration like "15m <prompt>".',
+              );
+            };
+
+            const { turn, terminal } = yield* thread.turn("/every list");
+            assert.equal(terminal.status, "completed");
+            assert.equal(sent.length, 1);
+            const notices = harness.turnItems(turn).filter((item) => item.type === "system_notice");
+            assert.equal(notices.length, 1);
+            assert.equal(notices[0]?.level, "warning");
+            assert.include(notices[0]?.message, "Could not parse the schedule");
+          }),
+        ),
+    );
+
+    it.effect("applies plan mode for /plan with and without a prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sent: Array<CopilotMessageOptions> = [];
+          const { copilot, harness, thread } = yield* open({
+            onSend: (session, message) => {
+              sent.push(message);
+              session.reply(message, "ok");
+            },
+          });
+          yield* thread.turn("warmup");
+          copilot.session.commands = ["plan"];
+          copilot.session.onInvokeCommand = (_name, input) =>
+            input.length > 0
+              ? { kind: "agent-prompt", prompt: `[[PLAN]] ${input}`, mode: "plan" }
+              : { kind: "completed", mode: "plan" };
+
+          const withPrompt = yield* thread.turn("/plan add a test");
+          assert.equal(withPrompt.terminal.status, "completed");
+          assert.equal(sent.length, 2);
+          assert.equal(sent[1]?.prompt, "[[PLAN]] add a test");
+          assert.equal(sent[1]?.displayPrompt, "/plan add a test");
+          assert.include(copilot.session.calls, "setAgentMode:plan");
+
+          const emptyPlan = yield* thread.turn("/plan");
+          assert.equal(emptyPlan.terminal.status, "completed");
+          assert.equal(sent.length, 2);
+          const notices = harness
+            .turnItems(emptyPlan.turn)
+            .filter((item) => item.type === "system_notice");
+          assert.equal(notices.length, 1);
+          assert.include(notices[0]?.message, "plan mode");
+        }),
+      ),
+    );
+
+    it.effect("handles text and select-subcommand results for /usage, /blame, and /chronicle", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sent: Array<CopilotMessageOptions> = [];
+          const { copilot, harness, thread } = yield* open({
+            onSend: (session, message) => {
+              sent.push(message);
+              session.reply(message, "ok");
+            },
+          });
+          yield* thread.turn("warmup");
+          copilot.session.commands = ["usage", "blame", "chronicle"];
+          copilot.session.onInvokeCommand = (name, input) => {
+            if (name === "usage") return { kind: "text", text: "Session Usage: 0 AI Credits" };
+            if (name === "blame") {
+              return { kind: "agent-prompt", prompt: `BLAME:${input}` };
+            }
+            return {
+              kind: "select-subcommand",
+              command: "chronicle",
+              options: [{ name: "standup", description: "Generate a standup update" }],
+            };
+          };
+
+          const usageTurn = yield* thread.turn("/usage");
+          const chronicleTurn = yield* thread.turn("/chronicle");
+          const blameTurn = yield* thread.turn("/blame HEAD");
+
+          assert.equal(blameTurn.terminal.status, "completed");
+          assert.equal(sent.length, 2);
+          assert.equal(sent[1]?.prompt, "BLAME:HEAD");
+          assert.equal(sent[1]?.displayPrompt, "/blame HEAD");
+
+          const usageNotices = harness
+            .turnItems(usageTurn.turn)
+            .filter((item) => item.type === "system_notice");
+          assert.equal(usageNotices[0]?.message, "Session Usage: 0 AI Credits");
+
+          const chronicleNotices = harness
+            .turnItems(chronicleTurn.turn)
+            .filter((item) => item.type === "system_notice");
+          assert.include(chronicleNotices[0]?.message, "/chronicle standup");
         }),
       ),
     );

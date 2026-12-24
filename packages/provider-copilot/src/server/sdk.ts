@@ -85,18 +85,100 @@ export interface CopilotSessionRules {
 type AutoCatalog = NonNullable<Awaited<ReturnType<SdkRpc["models"]["list"]>>["auto"]>;
 export type CopilotAutoTier = AutoCatalog["tiers"][number] & { readonly isDefault: boolean };
 
-/** Copilot's own commands that stand for a prompt. The others act on its terminal interface. */
+/** Copilot's own commands that T3 exposes. The others act on its terminal interface or duplicate T3 controls. */
 export const COPILOT_PROMPT_COMMANDS = [
   { name: "review", description: "Review your changes with Copilot's code review agent" },
   { name: "security-review", description: "Check your changes for security vulnerabilities" },
   { name: "research", description: "Investigate a topic across GitHub and the web" },
   { name: "rubber-duck", description: "Get a second opinion on the current work" },
   { name: "init", description: "Write Copilot instructions for this repository" },
+  {
+    name: "blame",
+    description: "Trace code history with git blame and linked Copilot sessions",
+    input: { hint: "text | pull request | commit" },
+  },
+  {
+    name: "chronicle",
+    description: "Session history tools and insights",
+    input: { hint: "standup | search | tips | cost-tips | improve | reindex" },
+  },
+  {
+    name: "plan",
+    description: "Create an implementation plan before coding",
+    input: { hint: "prompt" },
+  },
+  {
+    name: "every",
+    description: "Schedule a recurring prompt or skill for this live session",
+    input: { hint: "<interval> <prompt>" },
+  },
+  {
+    name: "after",
+    description: "Schedule a one-shot prompt or skill for this live session",
+    input: { hint: "<delay> <prompt>" },
+  },
+  {
+    name: "context",
+    description: "Show context window token usage for the current model",
+  },
+  {
+    name: "usage",
+    description: "Display session usage metrics and statistics",
+  },
+  {
+    name: "env",
+    description: "Show loaded instructions, MCP servers, skills, agents, and plugins",
+  },
+  {
+    name: "list-dirs",
+    description: "Display allowed directories and exact session path grants",
+  },
 ] as const;
 
 const PROMPT_COMMANDS: ReadonlySet<string> = new Set(
   COPILOT_PROMPT_COMMANDS.map(({ name }) => name),
 );
+
+export const COPILOT_COMMAND_ALIASES: Readonly<Record<string, string>> = {
+  loop: "every",
+};
+
+export const COPILOT_SCHEDULE_COMMANDS: ReadonlySet<string> = new Set(["every", "after"]);
+
+export const COPILOT_DIRECT_COMMANDS: ReadonlySet<string> = new Set([
+  "blame",
+  "chronicle",
+  "plan",
+  "every",
+  "after",
+  "context",
+  "usage",
+  "env",
+  "list-dirs",
+]);
+
+export type CopilotCommandResult =
+  | {
+      readonly kind: "agent-prompt";
+      readonly prompt: string;
+      readonly displayPrompt?: string | undefined;
+      readonly mode?: "interactive" | "plan" | undefined;
+      readonly notice?: string | undefined;
+    }
+  | {
+      readonly kind: "text";
+      readonly text: string;
+    }
+  | {
+      readonly kind: "completed";
+      readonly message?: string | undefined;
+      readonly mode?: "interactive" | "plan" | undefined;
+    }
+  | {
+      readonly kind: "select-subcommand";
+      readonly command: string;
+      readonly options: ReadonlyArray<{ readonly name: string; readonly description: string }>;
+    };
 
 export interface CopilotAgent {
   readonly id: string;
@@ -157,8 +239,11 @@ export interface CopilotSessionHandle {
   readonly abortCompaction: () => Promise<void>;
   /** The skills, and those of Copilot's own commands that T3 offers. */
   readonly commandNames: () => Promise<ReadonlyArray<string>>;
-  /** The prompt a skill or command stands for, as when it is invoked in Copilot's own CLI. */
-  readonly commandPrompt: (name: string, input: string) => Promise<string | undefined>;
+  /** Runs a skill or supported built-in command via Copilot's native command RPC. */
+  readonly invokeCommand: (
+    name: string,
+    input: string,
+  ) => Promise<CopilotCommandResult | undefined>;
 }
 
 export interface CopilotClientHandle {
@@ -501,9 +586,41 @@ function sessionHandle(
       ).commands.flatMap(({ kind, name }) =>
         kind === "skill" || (kind === "builtin" && PROMPT_COMMANDS.has(name)) ? [name] : [],
       ),
-    commandPrompt: async (name, input) => {
+    invokeCommand: async (name, input) => {
       const result = await session.rpc.commands.invoke({ name, input });
-      return result.kind === "agent-prompt" ? result.prompt : undefined;
+      const mode =
+        "mode" in result && (result.mode === "interactive" || result.mode === "plan")
+          ? result.mode
+          : undefined;
+      switch (result.kind) {
+        case "agent-prompt":
+          return {
+            kind: "agent-prompt",
+            prompt: result.prompt,
+            displayPrompt: result.displayPrompt,
+            ...(mode === undefined ? {} : { mode }),
+            ...(result.notice === undefined ? {} : { notice: result.notice }),
+          };
+        case "text":
+          return { kind: "text", text: result.text };
+        case "completed":
+          return {
+            kind: "completed",
+            ...(result.message === undefined ? {} : { message: result.message }),
+            ...(mode === undefined ? {} : { mode }),
+          };
+        case "select-subcommand":
+          return {
+            kind: "select-subcommand",
+            command: result.command,
+            options: result.options.map((option) => ({
+              name: option.name,
+              description: option.description,
+            })),
+          };
+        default:
+          return undefined;
+      }
     },
   };
 }
