@@ -5,6 +5,7 @@ import { msg } from "gt-i18n";
 
 import { providerClients } from "../providerClients.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
+import type { PendingThreadRequests } from "./threadRequests.ts";
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
 
 export const FORK_UNAVAILABLE = msg("Cannot fork from the last response.");
@@ -72,30 +73,42 @@ export function canStartFreshSession(
   return supported === true && (hasHistory || thread?.forkedFrom != null);
 }
 
-export function isFreshSessionCommand(input: {
-  readonly text: string;
-  readonly commandText?: string;
-  readonly driver: ProviderDriverKind | undefined;
-}): boolean {
-  return (
-    /^\/clear$/i.test((input.commandText ?? input.text).trim()) ||
-    providerClients.get(input.driver)?.isFreshSessionCommand?.(input.text) === true
-  );
-}
-
-/** The composer runs these drafts itself, so they never queue for or steer a running turn. */
-export function composerRunsDraftLocally(input: {
+interface FreshSessionDraft {
   readonly text: string;
   /** The text a send reads commands from, when it strips more than `text`. */
   readonly commandText?: string;
-  readonly holdsOnlyText: boolean;
-  readonly sideChat: boolean;
-  readonly usageLimits: boolean;
-  readonly codexFeedback: boolean;
-  readonly freshSession: boolean;
   readonly driver: ProviderDriverKind | undefined;
-  readonly fork: boolean;
-}): boolean {
+  readonly holdsOnlyText: boolean;
+  readonly freshSession: boolean;
+  readonly requestPending: boolean;
+}
+
+export function resolveFreshSessionCommand(
+  input: FreshSessionDraft,
+  readPendingRequests?: () => PendingThreadRequests | null,
+): "arm" | "blocked" | null {
+  if (!input.holdsOnlyText || !input.freshSession) return null;
+  if (providerClients.get(input.driver)?.isFreshSessionCommand?.(input.text)) {
+    // A request can arrive between rendering the composer and sending a held draft.
+    const pending = readPendingRequests?.();
+    return input.requestPending || pending?.approvals.length || pending?.userInputs.length
+      ? "blocked"
+      : "arm";
+  }
+  return !input.requestPending && /^\/clear$/i.test((input.commandText ?? input.text).trim())
+    ? "arm"
+    : null;
+}
+
+/** The composer runs these drafts itself, so they never queue for or steer a running turn. */
+export function composerRunsDraftLocally(
+  input: FreshSessionDraft & {
+    readonly sideChat: boolean;
+    readonly usageLimits: boolean;
+    readonly codexFeedback: boolean;
+    readonly fork: boolean;
+  },
+): boolean {
   if (input.sideChat && parseSideChatCommand(input.text) !== null) return true;
   if (!input.holdsOnlyText) return false;
   const commandText = input.commandText ?? input.text;
@@ -103,6 +116,6 @@ export function composerRunsDraftLocally(input: {
     (input.usageLimits && isUsageLimitsCommand(input.text)) ||
     (input.codexFeedback && parseCodexFeedbackCommand(commandText) !== null) ||
     (input.fork && isForkComposerCommand(commandText)) ||
-    (input.freshSession && isFreshSessionCommand(input))
+    resolveFreshSessionCommand(input) !== null
   );
 }

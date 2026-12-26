@@ -116,10 +116,11 @@ import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2T
 import {
   canStartFreshSession,
   compactionBlocksSteering,
-  isFreshSessionCommand,
+  resolveFreshSessionCommand,
   resolveComposerDispatchMode,
   type ActiveTurnComposerAction,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import * as Atom from "effect/reactivity/Atom";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -871,14 +872,29 @@ export function useThreadComposerState(input: {
     const provider = serverConfig?.providers.find(
       (entry) => entry.instanceId === modelSelection.instanceId,
     );
-    // A redirect's text answers its approval, so /clear there is that text, not the command.
-    if (
-      beforeDispatch === undefined &&
-      canStartFreshSession(thread, serverConfig?.environment.capabilities.freshContext) &&
-      attachments.length === 0 &&
-      draft.context === undefined &&
-      isFreshSessionCommand({ text: draft.text, driver: provider?.driver })
-    ) {
+    const freshCommand = resolveFreshSessionCommand(
+      {
+        text: draft.text,
+        driver: provider?.driver,
+        holdsOnlyText: attachments.length === 0 && draft.context === undefined,
+        freshSession: canStartFreshSession(
+          thread,
+          serverConfig?.environment.capabilities.freshContext,
+        ),
+        requestPending: beforeDispatch !== undefined,
+      },
+      () =>
+        selectedThreadDetailRef === null
+          ? null
+          : appAtomRegistry.get(
+              environmentThreadDetails.pendingRequestsAtom(selectedThreadDetailRef),
+            ),
+    );
+    if (freshCommand === "blocked") {
+      Dialog.alert(resolve(THREAD_STATUS_TEXT.input));
+      return null;
+    }
+    if (freshCommand === "arm") {
       setFreshSessionPending(threadKey, true);
       clearComposerDraftContent(threadKey);
       return null;

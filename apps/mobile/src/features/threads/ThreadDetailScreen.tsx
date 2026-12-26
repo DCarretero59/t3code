@@ -1221,12 +1221,11 @@ function ThreadDetailBody(
     if (!target) Dialog.alert(messages(FORK_UNAVAILABLE));
     else if (consumeCommand()) fork(target);
   };
-  const freshSessionAvailable =
-    canRunThreadCommand &&
-    canStartFreshSession(
-      props.selectedThread,
-      props.serverConfig?.environment.capabilities.freshContext,
-    );
+  const freshSessionSupported = canStartFreshSession(
+    props.selectedThread,
+    props.serverConfig?.environment.capabilities.freshContext,
+  );
+  const freshSessionAvailable = canRunThreadCommand && freshSessionSupported;
   const rowsHaveCompactableMessage = useQuietVisibleTurnItemsValue(
     rowsRef,
     selectHasCompactableMessage,
@@ -2364,6 +2363,11 @@ function ThreadDetailBody(
                         serverConfig={props.serverConfig}
                         queueCount={props.selectedThreadQueueCount}
                         activeThreadBusy={props.activeThreadBusy}
+                        freshSessionBlocked={
+                          freshSessionSupported &&
+                          (props.activePendingApproval !== null ||
+                            props.activePendingUserInput !== null)
+                        }
                         redirectsApproval={
                           props.activePendingApprovals.length > 0 &&
                           props.activePendingUserInput === null

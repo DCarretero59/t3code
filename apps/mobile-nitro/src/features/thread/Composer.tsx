@@ -19,8 +19,9 @@ import {
   type ActiveTurnComposerAction,
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
-  isFreshSessionCommand,
+  resolveFreshSessionCommand,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import type {
   ThreadPendingApproval,
   ThreadPendingUserInput,
@@ -1199,7 +1200,8 @@ export const Composer = memo(function Composer(props: {
     usageLimits: local.offersUsageLimits,
     codexFeedback: local.codexFeedback && !redirectsApproval,
     fork: local.handlesFork,
-    freshSession: local.offersFreshSession && !redirectsApproval,
+    freshSession: props.onSend === undefined && local.offersFreshSession,
+    requestPending: redirectsApproval,
   });
   const presentation = resolveComposerSendPresentation(
     {
@@ -1297,13 +1299,21 @@ export const Composer = memo(function Composer(props: {
         return;
       }
     }
-    if (
-      threadCommand &&
-      local.offersFreshSession &&
-      sending.length === 0 &&
-      records.length === 0 &&
-      isFreshSessionCommand({ text: typed, driver: local.provider?.driver })
-    ) {
+    const freshCommand = resolveFreshSessionCommand(
+      {
+        text: typed,
+        driver: local.provider?.driver,
+        holdsOnlyText: sending.length === 0 && records.length === 0,
+        freshSession: props.onSend === undefined && local.offersFreshSession,
+        requestPending: redirectsApproval,
+      },
+      () => appAtomRegistry.get(environmentThreadDetails.pendingRequestsAtom(props.threadRef)),
+    );
+    if (freshCommand === "blocked") {
+      void showAlert(m(THREAD_STATUS_TEXT.input), "");
+      return;
+    }
+    if (freshCommand === "arm") {
       setFreshSessionPending(composerKey, true);
       clearDraft();
       return;

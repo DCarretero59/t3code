@@ -1,4 +1,4 @@
-import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { RunId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
@@ -6,6 +6,7 @@ import {
   canStartFreshSession,
   compactionBlocksSteering,
   composerRunsDraftLocally,
+  resolveFreshSessionCommand,
 } from "./composerDispatch.ts";
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {
@@ -67,6 +68,7 @@ it("can start fresh before a fork sends its first message", () => {
 it("treats only the commands the composer runs itself as local", () => {
   const none = {
     driver: undefined,
+    requestPending: false,
     holdsOnlyText: true,
     sideChat: false,
     usageLimits: false,
@@ -92,6 +94,26 @@ it("treats only the commands the composer runs itself as local", () => {
     text: "/restart fresh",
   };
   expect(composerRunsDraftLocally(restart)).toBe(true);
+  const interrupted = { ...restart, requestPending: true };
+  expect(composerRunsDraftLocally(interrupted)).toBe(true);
+  expect(resolveFreshSessionCommand(interrupted)).toBe("blocked");
+  expect(resolveFreshSessionCommand({ ...interrupted, freshSession: false })).toBeNull();
+  expect(resolveFreshSessionCommand({ ...interrupted, text: "/clear" })).toBeNull();
+  expect(resolveFreshSessionCommand({ ...interrupted, text: "deny" })).toBeNull();
+  expect(resolveFreshSessionCommand(restart)).toBe("arm");
+  expect(
+    resolveFreshSessionCommand(restart, () => ({
+      approvals: [
+        {
+          requestId: RuntimeRequestId.make("late"),
+          requestKind: "command",
+          createdAt: "2026-09-05T00:00:00.000Z",
+          responseCapability: "live",
+        },
+      ],
+      userInputs: [],
+    })),
+  ).toBe("blocked");
   expect(composerRunsDraftLocally({ ...restart, text: " /Restart  FRESH " })).toBe(true);
   expect(
     composerRunsDraftLocally({ ...restart, driver: ProviderDriverKind.make("acpRegistry") }),

@@ -3707,7 +3707,7 @@ export default function ChatView(props: ChatViewProps) {
     panelAnimationsActive,
     panelAnimationDurationMs,
     keepFullHistory,
-    freshSessionAvailable: freshSessionCommandAvailable,
+    freshSessionAvailable,
     onForkLatest,
     resumeCompactionTokens,
     usageLimitsKey,
@@ -4613,6 +4613,7 @@ export default function ChatView(props: ChatViewProps) {
                                 sideChatAvailable={sideChat.available}
                                 sideChatDisabledReason={sideChatDisabledReason}
                                 onForkLatest={onForkLatest}
+                                freshSessionAvailable={freshSessionAvailable}
                                 onFreshSession={
                                   freshSessionCommandAvailable ? armFreshSessionStable : undefined
                                 }
