@@ -1,9 +1,10 @@
 import { CopilotClient } from "@microsoft/copilot-sdk";
 import { assert, describe, it, vi } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -232,14 +233,72 @@ describe("CopilotAdapter", () => {
             COPILOT_GITHUB_TOKEN: "server-token",
           }),
         );
-        yield* AdapterHarness.open(yield* makeFakeCopilotAdapter(copilot, instance), {
-          cwd: CWD,
-          runtimePolicy: { environment: { GH_TOKEN: Redacted.make("repository-token") } },
-        });
+        yield* AdapterHarness.open(
+          yield* makeFakeCopilotAdapter(copilot, { environment: instance }),
+          {
+            cwd: CWD,
+            runtimePolicy: { environment: { GH_TOKEN: Redacted.make("repository-token") } },
+          },
+        );
         assert.strictEqual(copilot.environment.GH_TOKEN, expected);
         assert.strictEqual(copilot.environment.COPILOT_GITHUB_TOKEN, token);
         assert.isUndefined(copilot.environment.GITHUB_TOKEN);
       }),
+    );
+
+    it.effect("keeps the instance prompt and T3 tool instructions on create and resume", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const copilot = new FakeCopilotRuntime();
+          const instanceId = ProviderInstanceId.make("copilot-work");
+          const systemPromptOverride =
+            "Check the acceptance criteria first.\nExplain the tradeoffs.";
+          const adapter = yield* makeFakeCopilotAdapter(copilot, {
+            instanceId,
+            systemPromptOverride,
+          });
+          const harness = yield* AdapterHarness.open(adapter, {
+            cwd: CWD,
+            model: "auto",
+            threadId: ThreadId.make("work-thread"),
+          });
+          const thread = yield* harness.ensureThread();
+          yield* (yield* McpProviderSessions).set({
+            environmentId: EnvironmentId.make("test"),
+            threadId: thread.threadId,
+            providerInstanceId: instanceId,
+            providerSessionId: "work-session",
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer fixture",
+            browserToolsAvailable: false,
+          });
+          yield* thread.turn("Start");
+          const first = copilot.session;
+          const prompt = first.options.systemMessage;
+          assert(prompt?.mode === "customize");
+          assert.equal(prompt.sections?.tone?.action, "remove");
+          const transform = prompt.sections?.last_instructions?.action;
+          assert(typeof transform === "function");
+          const tools = "Keep the tool guidance.";
+          const closing = "Respond concisely to the user, but be thorough in your work.";
+          assert.equal(transform(`${tools}\n${closing}`), `${tools}\n`);
+          assert.include(prompt.content, systemPromptOverride);
+          assert.include(prompt.content, "<runtime_info>");
+          assert.include(prompt.content, "t3_background_wait");
+
+          const other = yield* open({});
+          yield* other.thread.turn("Start");
+          const standard = other.copilot.session.options.systemMessage;
+          assert.equal(standard?.mode, "append");
+          assert.notInclude(standard?.content, systemPromptOverride);
+
+          copilot.settings = { programmaticToolCalling: { value: true, default: false } };
+          yield* thread.turn("Continue");
+          assert.notStrictEqual(copilot.session, first);
+          assert.equal(copilot.session.sessionId, first.sessionId);
+          assert.deepEqual(copilot.session.options.systemMessage, prompt);
+        }),
+      ),
     );
 
     it.effect("interrupting the answer keeps its background agent and delivers the result", () =>

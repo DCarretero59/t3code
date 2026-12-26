@@ -227,6 +227,7 @@ const SETTINGS_SEARCH_TERMS = {
     msg("Show in Usage"),
     msg("Native sessions"),
     msg({ context: "settings field, the program a provider runs" })`Command`,
+    msg("System prompt"),
     msg("Display name"),
     msg("Name"),
     msg({ context: "settings search keyword" })`provider accounts`,

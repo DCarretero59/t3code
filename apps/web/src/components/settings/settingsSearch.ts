@@ -1322,6 +1322,7 @@ const SETTINGS_SEARCH_ITEMS = [
       msg("Show in Usage"),
       msg("Native sessions"),
       msg({ context: "settings field, the program a provider runs" })`Command`,
+      msg("System prompt"),
       msg("Display name"),
       msg("ChatGPT account"),
       msg(

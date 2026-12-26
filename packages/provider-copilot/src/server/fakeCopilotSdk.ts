@@ -4,7 +4,7 @@ import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { makeCopilotAdapter } from "./adapter.ts";
+import { makeCopilotAdapter, type CopilotAdapterOptions } from "./adapter.ts";
 import {
   CopilotSdk,
   CopilotSdkError,
@@ -272,12 +272,13 @@ export class FakeCopilotRuntime {
 
 export const makeFakeCopilotAdapter = (
   runtime: FakeCopilotRuntime,
-  environment: NodeJS.ProcessEnv = {},
+  options: Partial<CopilotAdapterOptions> = {},
 ) =>
   makeCopilotAdapter({
     instanceId: ProviderInstanceId.make("copilot-test"),
     binaryPath: "copilot",
-    environment,
+    environment: {},
+    ...options,
   }).pipe(
     Effect.provideService(CopilotSdk, {
       open: (input) =>

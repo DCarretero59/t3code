@@ -134,6 +134,7 @@ export const CopilotDriver: ProviderDriver<CopilotSettings, CopilotDriverEnv, Pa
           makeCopilotAdapter({
             instanceId,
             binaryPath: settings.binaryPath,
+            systemPromptOverride: settings.systemPromptOverride,
             environment: processEnv,
             getModels: () => models,
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),

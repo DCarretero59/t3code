@@ -123,6 +123,10 @@ const BACKGROUND_WAIT_INSTRUCTIONS =
 
 const RESUME_PROMPT = "Continue from where you left off.";
 
+// Copilot repeats its brevity rule outside the tone section, alongside tool guidance.
+const withoutClosingBrevityRule = (instructions: string) =>
+  instructions.replace("Respond concisely to the user, but be thorough in your work.", "");
+
 const CONSENT_OPTIONS = [
   { decision: "accept" as const, label: "Approve" },
   { decision: "decline" as const, label: "Decline" },
@@ -583,6 +587,7 @@ const MODEL_OUTPUT_EVENTS: ReadonlySet<CopilotEvent["type"]> = new Set(
 export interface CopilotAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string;
+  readonly systemPromptOverride?: string | undefined;
   readonly environment: NodeJS.ProcessEnv;
   /** The last catalog Copilot listed, which holds each model's context sizes. */
   readonly getModels?: () => ReadonlyArray<CopilotModel>;
@@ -1973,7 +1978,16 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           clientName: "t3-code",
           workingDirectory: config.cwd,
           enableConfigDiscovery: true,
-          systemMessage: { mode: "append", content: config.systemMessage },
+          systemMessage: options.systemPromptOverride
+            ? {
+                mode: "customize",
+                sections: {
+                  tone: { action: "remove" },
+                  last_instructions: { action: withoutClosingBrevityRule },
+                },
+                content: `${options.systemPromptOverride}\n\n${config.systemMessage}`,
+              }
+            : { mode: "append", content: config.systemMessage },
           inference: copilotInference(selection, models),
           events: {
             streaming: true,
