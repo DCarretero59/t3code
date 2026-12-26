@@ -244,7 +244,10 @@ export interface CopilotSessionHandle {
   /** Whether the user has trusted the repository around `cwd` in Copilot. */
   readonly trustsProject: (cwd: string) => Promise<boolean>;
   /** Lets a trusted project's own hooks, language servers and these MCP servers run. */
-  readonly allowProjectCommands: (servers: ReadonlyArray<string>) => Promise<void>;
+  readonly allowProjectCommands: (
+    servers: ReadonlyArray<string>,
+    excludedTools: ReadonlyArray<string>,
+  ) => Promise<void>;
   /** Also withholds the MCP servers of agent files the session loads later. */
   readonly withholdAgentServers: () => Promise<void>;
   /** Without an id, returns to Copilot's own agent. False when the project has no such agent. */
@@ -636,10 +639,10 @@ function sessionHandle(
       const path = gitRoot ?? cwd;
       return (await session.rpc.permissions.folderTrust.isTrusted({ path })).trusted;
     },
-    allowProjectCommands: async (servers) => {
+    allowProjectCommands: async (servers, excludedTools) => {
       await session.rpc.options.update({
         hooks: { enableRepositoryHooks: true },
-        tools: { excludedTools: [] },
+        tools: { excludedTools: [...excludedTools] },
       });
       for (const serverName of servers) await session.rpc.mcp.enable({ serverName });
     },

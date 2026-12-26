@@ -42,6 +42,7 @@ Declining an action does not end the turn. Copilot is told you declined and carr
 
 T3 Code follows the Copilot CLI's own `settings.json` on the server machine: its sandbox, allowed and blocked URLs, disabled skills, extra skill folders, memory, image generation, and co-author line. Changes apply on the first message you send after the current turn and any background commands and agents finish. Use **Stop** to end that work sooner.
 
+- **[Programmatic tool calling](https://docs.github.com/en/copilot/concepts/prompting-and-context/programmatic-tool-calling)** lets Copilot run a short program that calls several tools. To enable it, use `/settings programmaticToolCalling on` in Copilot CLI 1.0.123 or later on the server. Older versions leave it off. When Copilot asks to change something through an MCP tool inside a program, you can approve that call once or decline it. **Full access** and tools you already approved for the session can skip Copilot's prompts. T3 Code still shows consent requests from the MCP server during the program.
 - **Sandbox**: When Copilot needs to run a command outside its sandbox, it asks first, even in **Full access**.
 - **A project's own commands**: Hooks in `.github/hooks`, language servers in `.github/lsp.json`, and MCP servers in the project's agent files run in **Full access**, or in any mode if you have trusted the repository's root folder in the Copilot CLI. Otherwise the project's agents still work, without those servers.
 
