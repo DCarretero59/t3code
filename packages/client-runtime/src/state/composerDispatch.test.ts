@@ -1,6 +1,12 @@
+import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
-import { compactionBlocksSteering, composerRunsDraftLocally } from "./composerDispatch.ts";
+import {
+  canStartFreshSession,
+  compactionBlocksSteering,
+  composerRunsDraftLocally,
+} from "./composerDispatch.ts";
 
 it("blocks steering for explicit compaction, and for automatic compaction unless the provider takes steers then", () => {
   const during = (
@@ -48,8 +54,19 @@ it("blocks steering for explicit compaction, and for automatic compaction unless
   ).toBe(false);
 });
 
+it("can start fresh before a fork sends its first message", () => {
+  const fork = {
+    latestRun: null,
+    forkedFrom: { type: "run", threadId: ThreadId.make("parent"), runId: RunId.make("first") },
+  } as const;
+  expect(canStartFreshSession(fork, true)).toBe(true);
+  expect(canStartFreshSession(fork, false)).toBe(false);
+  expect(canStartFreshSession({ latestRun: null, forkedFrom: null }, true)).toBe(false);
+});
+
 it("treats only the commands the composer runs itself as local", () => {
   const none = {
+    driver: undefined,
     holdsOnlyText: true,
     sideChat: false,
     usageLimits: false,
@@ -68,6 +85,28 @@ it("treats only the commands the composer runs itself as local", () => {
   for (const text of ["/btw why?", "/usage-limits", "/feedback slow", "/clear", "/fork"]) {
     expect(composerRunsDraftLocally({ ...all, text })).toBe(true);
     expect(composerRunsDraftLocally({ ...none, text })).toBe(false);
+  }
+  const restart = {
+    ...all,
+    driver: ProviderDriverKind.make("githubCopilot"),
+    text: "/restart fresh",
+  };
+  expect(composerRunsDraftLocally(restart)).toBe(true);
+  expect(composerRunsDraftLocally({ ...restart, text: " /Restart  FRESH " })).toBe(true);
+  expect(
+    composerRunsDraftLocally({ ...restart, driver: ProviderDriverKind.make("acpRegistry") }),
+  ).toBe(false);
+  expect(composerRunsDraftLocally({ ...restart, holdsOnlyText: false })).toBe(false);
+  expect(composerRunsDraftLocally({ ...restart, freshSession: false })).toBe(false);
+  for (const text of [
+    "/restart",
+    "\n/restart fresh",
+    "/restart fresh\r\n",
+    "/restart\nfresh",
+    "/restart fresh and explain",
+    "Explain /restart fresh",
+  ]) {
+    expect(composerRunsDraftLocally({ ...restart, text, commandText: text.trim() })).toBe(false);
   }
   expect(composerRunsDraftLocally({ ...all, text: "fix the bug" })).toBe(false);
   expect(composerRunsDraftLocally({ ...all, holdsOnlyText: false, text: "/clear" })).toBe(false);

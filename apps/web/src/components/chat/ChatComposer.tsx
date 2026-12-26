@@ -3564,6 +3564,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerEnvironmentContexts.length === 0;
   const codexFeedbackOffered = selectedProvider === "codex" && multipleModelSelections === null;
   const commandRunsLocally = composerRunsDraftLocally({
+    driver: selectedProvider,
     text: prompt,
     commandText: composerSendState.trimmedPrompt,
     holdsOnlyText: holdsNoAttachedContext && replyTo === null,

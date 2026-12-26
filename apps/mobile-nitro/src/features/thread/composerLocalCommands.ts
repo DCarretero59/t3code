@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  canStartFreshSession,
+  FORK_UNAVAILABLE,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -139,8 +142,7 @@ export function useComposerLocalCommands(
     offersFreshSession:
       hasThread &&
       !editingQueuedMessage &&
-      shell?.latestRun != null &&
-      config?.environment.capabilities.freshContext === true,
+      canStartFreshSession(shell, config?.environment.capabilities.freshContext),
     offersUsageLimits:
       !editingQueuedMessage &&
       provider !== null &&
