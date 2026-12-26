@@ -31,6 +31,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1901,6 +1902,15 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         return listedModels;
       });
 
+      const supportsPrograms = copilotCall("status", () => client.version()).pipe(
+        Effect.map(
+          (version) =>
+            parseSemver(version) !== null && compareSemverVersions(version, "1.0.123") >= 0,
+        ),
+        Effect.tapError(() => Effect.logWarning("copilot.program-version-unavailable")),
+        Effect.orElseSucceed(() => false),
+      );
+
       let requestCount = 0;
       const sessionOptions = (
         state: ThreadState,
@@ -1909,6 +1919,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         config: SessionConfig,
         withheldServers: ReadonlyArray<string>,
         models: ReadonlyArray<CopilotModel>,
+        programExclusions: ReadonlyArray<string>,
       ): CopilotSessionOptions => {
         const push = (next: ThreadInput) =>
           Queue.offerUnsafe(inputs, { type: "thread", state, session: sessionKey, input: next });
@@ -1941,11 +1952,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         };
         const autoApproves = (invocation: CopilotPermissionInvocation) => {
           const { promptRequest } = invocation;
-          if (
-            invocation.requiresHumanApproval === true ||
-            invocation.hostAutoApprovalAllowed === false
-          )
-            return false;
+          if (invocation.hostAutoApprovalAllowed === false) return false;
           switch (promptRequest?.kind) {
             case "mcp":
               return promptRequest.serverName === T3_MCP_SERVER;
@@ -1961,6 +1968,13 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
 
         /** What the user allowed for a running call: Copilot asks for a path, then for the call itself. */
         const approved = new Map<string, string>();
+        // MCP consent names the server, but the SDK omits the calling tool's id.
+        const programCalls = new Map<
+          string,
+          { server: string; program: string; agentId: string | undefined }
+        >();
+        // The LSP tool starts whatever command the project's `.github/lsp.json` names.
+        const excludedTools = config.trusted ? programExclusions : ["lsp", ...programExclusions];
         const autoTier = copilotAutoTier(selection);
         return {
           model: copilotModel(selection),
@@ -1979,7 +1993,36 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             streaming: true,
             includeSubAgentStreamingEvents: true,
             onEvent: (event) => {
-              if (event.type === "tool.execution_complete") approved.delete(event.data.toolCallId);
+              if (
+                event.type === "tool.execution_start" &&
+                event.data.programToolCallId !== undefined
+              ) {
+                const server = event.data.mcpConfigServerName ?? event.data.mcpServerName;
+                if (server !== undefined) {
+                  programCalls.set(event.data.toolCallId, {
+                    server,
+                    program: event.data.programToolCallId,
+                    agentId: event.agentId,
+                  });
+                }
+              }
+              if (event.type === "tool.execution_complete") {
+                approved.delete(event.data.toolCallId);
+                if (!programCalls.delete(event.data.toolCallId) && programCalls.size > 0) {
+                  for (const [id, call] of programCalls) {
+                    if (call.program === event.data.toolCallId) programCalls.delete(id);
+                  }
+                }
+              }
+              if (
+                event.type === "assistant.idle" ||
+                event.type === "subagent.completed" ||
+                event.type === "subagent.failed"
+              ) {
+                for (const [id, call] of programCalls) {
+                  if (call.agentId === event.agentId) programCalls.delete(id);
+                }
+              }
               if (event.type === "session.managed_settings_resolved") {
                 state.companyModel = Option.getOrUndefined(
                   decodeCompanyModelSettings(event.data.settings),
@@ -1993,22 +2036,23 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             mode: copilotPermissionMode(state.policy.runtimeMode),
             ...(config.user.sandbox === undefined ? {} : { sandbox: config.user.sandbox }),
             onRequest: async (request, invocation) => {
-              if (autoApproves(invocation)) return { kind: "approve-once" };
               const { toolCallId } = request;
-              const operation = JSON.stringify(request);
-              if (
-                toolCallId !== undefined &&
-                invocation.requiresHumanApproval !== true &&
-                approved.get(toolCallId) === operation
-              ) {
-                approved.delete(toolCallId);
-                return { kind: "approve-once" };
+              const programChange =
+                invocation.programToolCallId !== undefined &&
+                request.kind === "mcp" &&
+                request.readOnly !== true;
+              if (invocation.requiresHumanApproval !== true && !programChange) {
+                if (autoApproves(invocation)) return { kind: "approve-once" };
+                if (
+                  toolCallId !== undefined &&
+                  approved.has(toolCallId) &&
+                  approved.get(toolCallId) === JSON.stringify(request)
+                ) {
+                  approved.delete(toolCallId);
+                  return { kind: "approve-once" };
+                }
+                if (invocation.canAcceptAssistedApproval === true) return acceptAssistedApproval();
               }
-              if (
-                invocation.requiresHumanApproval !== true &&
-                invocation.canAcceptAssistedApproval === true
-              )
-                return acceptAssistedApproval();
               const { promptRequest } = invocation;
               const approval = describeCopilotApproval(request, invocation);
               return ask<CopilotPermissionResult>(
@@ -2040,7 +2084,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                       toolCallId !== undefined &&
                       result.kind !== "reject"
                     ) {
-                      approved.set(toolCallId, operation);
+                      approved.set(toolCallId, JSON.stringify(request));
                     }
                     resolve({ kind: "attributed", result, decisionContext: USER_ANSWER });
                     return true;
@@ -2072,6 +2116,12 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             onElicitationRequest: async (
               request: CopilotElicitation,
             ): Promise<CopilotElicitationResult> => {
+              const fromProgram = programCalls
+                .values()
+                .some(
+                  ({ server }) =>
+                    !request.elicitationSource?.trim() || server === request.elicitationSource,
+                );
               // T3 Code's own tools ask for approval this way, and only the user can give it.
               const own = await runPromise(
                 mcpSessions.findApprovalRequest(state.appThreadId, request.message),
@@ -2091,7 +2141,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 if (
                   own === undefined &&
                   request.mode !== "url" &&
-                  state.applied.permissionMode === "full-access"
+                  state.applied.permissionMode === "full-access" &&
+                  !fromProgram
                 ) {
                   return { action: "accept", content: {} };
                 }
@@ -2198,11 +2249,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           state: { memory: { enabled: config.user.memory } },
           tools: {
             imageGeneration: { enabled: config.user.imageGeneration },
-            ...(config.user.programmaticToolCalling === undefined
+            ...(programExclusions.length > 0 || config.user.programmaticToolCalling === undefined
               ? {}
               : { programmaticToolCalling: { enabled: config.user.programmaticToolCalling } }),
-            // It starts whatever command the project's `.github/lsp.json` names.
-            ...(config.trusted ? {} : { excludedTools: ["lsp"] }),
+            ...(excludedTools.length === 0 ? {} : { excludedTools }),
           },
           hooks: { enableRepositoryHooks: config.trusted },
           filesystem: {
@@ -2300,6 +2350,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           ? []
           : yield* copilotCall("agents.discover", () => client.projectAgentServers(config.cwd));
         const models = yield* readModels;
+        const programExclusions = (yield* supportsPrograms) ? [] : ["builtin:run_program"];
         const neverRan =
           state.providerThread.firstRunOrdinal === null && state.providerThread.forkedFrom === null;
         // Events can arrive before the call that opens the session returns.
@@ -2314,6 +2365,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             { ...config, user },
             withheld,
             models,
+            programExclusions,
           );
           const create = copilotCall("session.create", () =>
             client.createSession({ ...nativeOptions, sessionId: state.nativeId }),
@@ -2353,6 +2405,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             trusted
               ? session.allowProjectCommands(
                   withheld.filter((server) => !disabledServers(config.mcp).includes(server)),
+                  programExclusions,
                 )
               : session.withholdAgentServers(),
           );
