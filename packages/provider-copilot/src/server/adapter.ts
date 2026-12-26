@@ -66,6 +66,7 @@ import {
   type CopilotLane,
   type CopilotSubagent,
 } from "./projection.ts";
+import { isCopilotDraft } from "./routing.ts";
 import {
   copilotAgentMode,
   copilotPermissionMode,
@@ -1152,15 +1153,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       /** Output every agent produces the same way, the root one and its subagents. */
       const handleOutput = Effect.fnUntraced(function* (lane: CopilotLane, event: CopilotEvent) {
         // Fusion can still discard a draft; the one it picks arrives whole. Its tools ran either way.
-        if (
-          event.ephemeral === true &&
-          "fusion" in event.data &&
-          event.data.fusion !== undefined &&
-          event.data.fusion.commitId == null &&
-          !event.type.startsWith("tool.")
-        ) {
-          return;
-        }
+        if (isCopilotDraft(event) && !event.type.startsWith("tool.")) return;
         switch (event.type) {
           case "assistant.message_delta":
             return yield* appendText(
@@ -3114,7 +3107,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             const now = yield* DateTime.now;
             const messages = history.flatMap(
               (event): ReadonlyArray<OrchestrationV2ConversationMessage> => {
-                if (event.agentId !== undefined) return [];
+                if (event.agentId !== undefined || isCopilotDraft(event)) return [];
                 if (event.type !== "user.message" && event.type !== "assistant.message") return [];
                 const text = event.data.content;
                 if (text.trim().length === 0) return [];

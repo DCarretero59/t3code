@@ -190,6 +190,71 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect("keeps uncommitted Fusion drafts out of live and restored replies", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, thread } = yield* open({
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              const draft = {
+                fusionId: "f",
+                pattern: "cascade",
+                phaseId: "primary",
+                sourceModel: "draft",
+              };
+              session.emit(
+                "assistant.message_delta",
+                { messageId: "draft", deltaContent: "Private", fusion: draft },
+                { ephemeral: true },
+              );
+              session.emit("assistant.message", {
+                messageId: "draft",
+                content: "Discarded",
+                fusion: draft,
+              });
+              session.emit("assistant.message", {
+                messageId: "answer",
+                content: "Result",
+                model: "hydrafusion",
+                fusion: { fusionId: "f", commitId: "commit", sourceModel: "solver" },
+              });
+              session.idle();
+            },
+          });
+          const { turn } = yield* thread.turn("Solve");
+          assert.equal(harness.assistantText(turn), "Result");
+          const snapshot = yield* thread.readSnapshot();
+          assert.deepEqual(
+            snapshot.messages.map((message) => message.text),
+            ["Solve", "Result"],
+          );
+        }),
+      ),
+    );
+
+    it.effect("streams a phase-free Single without waiting for a commit", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, thread } = yield* open({
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              const fusion = { fusionId: "single", pattern: "single", sourceModel: "writer" };
+              session.emit(
+                "assistant.message_delta",
+                { messageId: "answer", deltaContent: "Ready", fusion },
+                { ephemeral: true },
+              );
+              session.emit("assistant.message", { messageId: "answer", content: "Ready", fusion });
+              session.idle();
+            },
+          });
+          const { turn } = yield* thread.turn("Check");
+          assert.equal(harness.assistantText(turn), "Ready");
+          assert.equal((yield* thread.readSnapshot()).messages.at(-1)?.text, "Ready");
+        }),
+      ),
+    );
+
     it.effect("runs a turn as the chosen agent and refuses one the project lacks", () =>
       Effect.scoped(
         Effect.gen(function* () {
