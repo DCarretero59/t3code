@@ -18,6 +18,7 @@ import {
   makeFakeCopilotAdapter,
   type FakeCopilotSession,
 } from "./fakeCopilotSdk.ts";
+import { copilotProviderModels } from "./models.ts";
 import {
   CopilotSdk,
   copilotEnvironmentProvider,
@@ -129,6 +130,47 @@ describe("copilotEnvironmentProvider", () => {
     assert.isUndefined(
       copilotEnvironmentProvider({ ...environment, COPILOT_PROVIDERS_CONFIG: "/p.json" }),
     );
+  });
+});
+
+describe("copilotProviderModels", () => {
+  it("offers only visible, enabled routing choices the SDK can run", () => {
+    const models = [{ id: "auto", name: "Auto", capabilities: { limits: {} } }];
+    const standard = {
+      id: "balanced-v2",
+      displayName: "Standard",
+      description: "Everyday tasks",
+      type: "auto",
+      fusionTier: "standard",
+      status: { enabled: true },
+      isDefault: true,
+    };
+    const hidden = { ...standard, id: "fast", status: { enabled: true, pickerVisible: false } };
+    const disabled = {
+      ...standard,
+      id: "deep",
+      type: "fusion",
+      fusionTier: "max",
+      status: { enabled: false },
+    };
+    const unsupported = { ...standard, type: "fusion", id: "unknown", fusionTier: "" };
+    const [fusion] = copilotProviderModels(models, [standard, hidden, disabled, unsupported]);
+    assert.equal(fusion?.slug, "auto");
+    assert.equal(fusion?.name, "Copilot Fusion");
+    assert.deepEqual(fusion?.capabilities?.optionDescriptors, [
+      {
+        id: "autoTier",
+        label: "Effort Level",
+        role: "reasoning",
+        type: "select",
+        options: [
+          { id: "balanced-v2", label: "Standard", description: "Everyday tasks", isDefault: true },
+        ],
+      },
+    ]);
+    const [auto] = copilotProviderModels(models, [hidden, disabled]);
+    assert.equal(auto?.name, "Auto");
+    assert.deepEqual(auto?.capabilities?.optionDescriptors, []);
   });
 });
 
