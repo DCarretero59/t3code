@@ -10,7 +10,7 @@ export function useCommitOnBlur(
 
   return {
     value: draft ?? value,
-    onChange: (event: ChangeEvent<HTMLInputElement>) => {
+    onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       const next = event.target.value;
       setDraft(normalizeDraft ? normalizeDraft(draft ?? value, next) : next);
     },
@@ -25,11 +25,11 @@ export function useCommitOnBlur(
         onCommit(next);
       }
     },
-    onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
+    onKeyDown: (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && event.currentTarget.tagName === "INPUT") {
         event.preventDefault();
-        (event.target as HTMLInputElement).blur();
+        event.currentTarget.blur();
       }
     },
   };
