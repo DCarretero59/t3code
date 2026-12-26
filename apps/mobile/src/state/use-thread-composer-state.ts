@@ -111,10 +111,12 @@ import {
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
-import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  canStartFreshSession,
   compactionBlocksSteering,
+  isFreshSessionCommand,
   resolveComposerDispatchMode,
   type ActiveTurnComposerAction,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -866,14 +868,16 @@ export function useThreadComposerState(input: {
       }
       return null;
     }
+    const provider = serverConfig?.providers.find(
+      (entry) => entry.instanceId === modelSelection.instanceId,
+    );
     // A redirect's text answers its approval, so /clear there is that text, not the command.
     if (
       beforeDispatch === undefined &&
-      selectedEnvironmentRuntime?.serverConfig?.environment.capabilities.freshContext === true &&
-      thread.latestRun != null &&
+      canStartFreshSession(thread, serverConfig?.environment.capabilities.freshContext) &&
       attachments.length === 0 &&
       draft.context === undefined &&
-      isClearComposerCommand(text)
+      isFreshSessionCommand({ text: draft.text, driver: provider?.driver })
     ) {
       setFreshSessionPending(threadKey, true);
       clearComposerDraftContent(threadKey);
@@ -884,9 +888,6 @@ export function useThreadComposerState(input: {
       alertModelUnavailable();
       return null;
     }
-    const provider = serverConfig?.providers.find(
-      (entry) => entry.instanceId === modelSelection.instanceId,
-    );
     const feedbackCommand =
       attachments.length === 0 && provider?.driver === "codex"
         ? parseCodexFeedbackCommand(text)

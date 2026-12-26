@@ -423,6 +423,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     );
   const handlesFork = queuedEdit === null && !props.redirectsApproval;
   const draftRunsLocally = composerRunsDraftLocally({
+    driver: selectedProviderStatus?.driver,
     text: draftMessage,
     holdsOnlyText: draftAttachments.length === 0,
     // A redirect's text answers its approval, so `/side` there is that text.

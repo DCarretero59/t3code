@@ -2,7 +2,10 @@ import { leadingBoundary } from "@t3tools/client-runtime/composer-editor/inline-
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  canStartFreshSession,
+  FORK_UNAVAILABLE,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { watchShownPage } from "./threadForkNavigation";
 import { useForkFromRun } from "./useForkFromRun";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -1220,8 +1223,10 @@ function ThreadDetailBody(
   };
   const freshSessionAvailable =
     canRunThreadCommand &&
-    props.selectedThread.latestRun != null &&
-    props.serverConfig?.environment.capabilities.freshContext === true;
+    canStartFreshSession(
+      props.selectedThread,
+      props.serverConfig?.environment.capabilities.freshContext,
+    );
   const rowsHaveCompactableMessage = useQuietVisibleTurnItemsValue(
     rowsRef,
     selectHasCompactableMessage,

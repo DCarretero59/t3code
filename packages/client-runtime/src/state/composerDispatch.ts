@@ -1,11 +1,10 @@
-import {
-  isClearComposerCommand,
-  isForkComposerCommand,
-  parseSideChatCommand,
-} from "@t3tools/shared/composerTrigger";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { isForkComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { msg } from "gt-i18n";
 
+import { providerClients } from "../providerClients.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
 
 export const FORK_UNAVAILABLE = msg("Cannot fork from the last response.");
@@ -65,6 +64,25 @@ export function alternateComposerDispatchAction(
   }) as ActiveTurnComposerAction;
 }
 
+export function canStartFreshSession(
+  thread: Pick<EnvironmentThreadShell, "latestRun" | "forkedFrom"> | null,
+  supported: boolean | undefined,
+  hasHistory = thread?.latestRun != null,
+): boolean {
+  return supported === true && (hasHistory || thread?.forkedFrom != null);
+}
+
+export function isFreshSessionCommand(input: {
+  readonly text: string;
+  readonly commandText?: string;
+  readonly driver: ProviderDriverKind | undefined;
+}): boolean {
+  return (
+    /^\/clear$/i.test((input.commandText ?? input.text).trim()) ||
+    providerClients.get(input.driver)?.isFreshSessionCommand?.(input.text) === true
+  );
+}
+
 /** The composer runs these drafts itself, so they never queue for or steer a running turn. */
 export function composerRunsDraftLocally(input: {
   readonly text: string;
@@ -75,6 +93,7 @@ export function composerRunsDraftLocally(input: {
   readonly usageLimits: boolean;
   readonly codexFeedback: boolean;
   readonly freshSession: boolean;
+  readonly driver: ProviderDriverKind | undefined;
   readonly fork: boolean;
 }): boolean {
   if (input.sideChat && parseSideChatCommand(input.text) !== null) return true;
@@ -84,6 +103,6 @@ export function composerRunsDraftLocally(input: {
     (input.usageLimits && isUsageLimitsCommand(input.text)) ||
     (input.codexFeedback && parseCodexFeedbackCommand(commandText) !== null) ||
     (input.fork && isForkComposerCommand(commandText)) ||
-    (input.freshSession && isClearComposerCommand(commandText))
+    (input.freshSession && isFreshSessionCommand(input))
   );
 }

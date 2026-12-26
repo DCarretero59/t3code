@@ -55,6 +55,7 @@ If your company manages Copilot, its [managed settings](https://docs.github.com/
 - **Background agents**: When an agent Copilot left running finishes, its result arrives as a new turn. **Stop** also ends those agents.
 - **Fork, rewind, and `/compact`** are supported. Add instructions after `/compact` to say what the summary should keep.
 - **Background commands**: A command Copilot leaves running keeps updating its output in the thread after the turn ends.
+- **If Copilot can't resume a session**, send `/restart fresh` by itself, then send your next message. Like `/clear`, this starts a new Copilot session in the same thread. Your model, permission mode, and settings stay the same. Earlier messages and diffs stay visible, but Copilot starts without that conversation. To cancel, dismiss the notice before you send the next message.
 - **Stop and resume**: **Resume** continues a stopped turn where it left off. Interrupting with a new message leaves background commands and agents running.
 - **Skills and commands**: Copilot's own skills appear in the composer's `$` menu. `/review`, `/security-review`, `/research`, `/rubber-duck`, and `/init` work as they do in the Copilot CLI.
 - **MCP servers**: Copilot loads the servers from its own config. If one needs you to sign in, T3 Code shows a sign-in link.

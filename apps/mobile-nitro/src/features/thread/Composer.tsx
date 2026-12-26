@@ -19,6 +19,7 @@ import {
   type ActiveTurnComposerAction,
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
+  isFreshSessionCommand,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type {
   ThreadPendingApproval,
@@ -61,7 +62,6 @@ import {
 } from "@t3tools/shared/composerInlineTokens";
 import {
   type ComposerTrigger,
-  isClearComposerCommand,
   isForkComposerCommand,
   isTriggerAtPromptStart,
   parseSideChatCommand,
@@ -1192,6 +1192,7 @@ export const Composer = memo(function Composer(props: {
   const redirectsApproval = (props.run?.approvals.length ?? 0) > 0;
   // Local commands never queue or steer.
   const draftRunsLocally = composerRunsDraftLocally({
+    driver: local.provider?.driver,
     text: draft,
     holdsOnlyText: attachments.length === 0,
     sideChat: props.run !== undefined && props.onSend === undefined && !redirectsApproval,
@@ -1301,7 +1302,7 @@ export const Composer = memo(function Composer(props: {
       local.offersFreshSession &&
       sending.length === 0 &&
       records.length === 0 &&
-      isClearComposerCommand(text)
+      isFreshSessionCommand({ text: typed, driver: local.provider?.driver })
     ) {
       setFreshSessionPending(composerKey, true);
       clearDraft();
