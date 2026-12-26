@@ -18,6 +18,7 @@ import {
   makeFakeCopilotAdapter,
   type FakeCopilotSession,
 } from "./fakeCopilotSdk.ts";
+import { copilotProviderModels } from "./models.ts";
 import {
   CopilotSdk,
   copilotEnvironmentProvider,
@@ -42,6 +43,15 @@ const open = (options: {
     });
     return { copilot, harness, thread: yield* harness.ensureThread() };
   });
+
+const notices = (harness: AdapterHarness.AdapterHarness) =>
+  harness
+    .events()
+    .flatMap((event) =>
+      event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+        ? [event.turnItem.message]
+        : [],
+    );
 
 const askToWrite = (session: FakeCopilotSession, file: string, humanOnly = false) => {
   const promptRequest = {
@@ -132,6 +142,47 @@ describe("copilotEnvironmentProvider", () => {
   });
 });
 
+describe("copilotProviderModels", () => {
+  it("offers only visible, enabled routing choices the SDK can run", () => {
+    const models = [{ id: "auto", name: "Auto", capabilities: { limits: {} } }];
+    const standard = {
+      id: "balanced-v2",
+      displayName: "Standard",
+      description: "Everyday tasks",
+      type: "auto",
+      fusionTier: "standard",
+      status: { enabled: true },
+      isDefault: true,
+    };
+    const hidden = { ...standard, id: "fast", status: { enabled: true, pickerVisible: false } };
+    const disabled = {
+      ...standard,
+      id: "deep",
+      type: "fusion",
+      fusionTier: "max",
+      status: { enabled: false },
+    };
+    const unsupported = { ...standard, type: "fusion", id: "unknown", fusionTier: "" };
+    const [fusion] = copilotProviderModels(models, [standard, hidden, disabled, unsupported]);
+    assert.equal(fusion?.slug, "auto");
+    assert.equal(fusion?.name, "Copilot Fusion");
+    assert.deepEqual(fusion?.capabilities?.optionDescriptors, [
+      {
+        id: "autoTier",
+        label: "Effort Level",
+        role: "reasoning",
+        type: "select",
+        options: [
+          { id: "balanced-v2", label: "Standard", description: "Everyday tasks", isDefault: true },
+        ],
+      },
+    ]);
+    const [auto] = copilotProviderModels(models, [hidden, disabled]);
+    assert.equal(auto?.name, "Auto");
+    assert.deepEqual(auto?.capabilities?.optionDescriptors, []);
+  });
+});
+
 describe("CopilotAdapter", () => {
   it.layer(COPILOT_TEST_LAYER)((it) => {
     it.effect("starts a session for a thread record that has none and keeps the record", () =>
@@ -144,6 +195,276 @@ describe("CopilotAdapter", () => {
           assert.equal(terminal.status, "completed");
           assert.equal(terminal.providerThreadId, record.id);
           assert.isNotNull(adopted.currentProviderThread().nativeThreadRef);
+        }),
+      ),
+    );
+
+    it.effect("attributes the committed Fusion answer separately from all billed calls", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, thread } = yield* open({
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              const draft = {
+                fusionId: "f",
+                pattern: "cascade",
+                phaseId: "primary",
+                sourceModel: "draft",
+              };
+              session.emit(
+                "assistant.message_delta",
+                { messageId: "draft", deltaContent: "Private", fusion: draft },
+                { ephemeral: true },
+              );
+              session.emit("assistant.message", {
+                messageId: "draft",
+                content: "Discarded",
+                fusion: draft,
+              });
+              session.emit("assistant.fusion_phase_completed", {
+                fusionId: "f",
+                phaseKind: "judge",
+                status: "succeeded",
+                model: "reviewer",
+                content: "Private verdict",
+              });
+              for (const model of ["draft", "reviewer", "solver"]) {
+                session.emit(
+                  "assistant.usage",
+                  { model, inputTokens: 10, fusion: { fusionId: "f" } },
+                  { ephemeral: true },
+                );
+              }
+              session.emit("assistant.message", {
+                messageId: "answer",
+                content: "Result",
+                model: "hydrafusion",
+                fusion: { fusionId: "f", commitId: "commit", sourceModel: "executor" },
+              });
+              session.emit("session.fusion_completed", {
+                fusionId: "f",
+                commitId: "commit",
+                outcome: "completed",
+                finalSourceModel: "solver",
+                followUpModel: "next",
+              });
+              session.idle();
+            },
+          });
+          const { turn } = yield* thread.turn("Solve");
+          assert.equal(harness.assistantText(turn), "Result");
+          const snapshot = yield* thread.readSnapshot();
+          assert.deepEqual(
+            snapshot.messages.map((message) => message.text),
+            ["Solve", "Result"],
+          );
+          const completed = harness.providerTurns().at(-1);
+          assert.equal(completed?.model, "solver");
+          assert.deepEqual(completed?.turnTokenUsage?.models, ["draft", "reviewer", "solver"]);
+          assert.equal(completed?.turnTokenUsage?.inputTokens, 30);
+          assert.deepEqual(notices(harness), [
+            "Copilot Fusion selected solver. Reviewed by reviewer.",
+          ]);
+        }),
+      ),
+    );
+
+    it.effect("separates held, fresh and queued answers within one provider turn", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({});
+          yield* thread.turn("Start");
+          copilot.session.say("Background result");
+          copilot.session.emit(
+            "assistant.usage",
+            { model: "fallback", inputTokens: 2 },
+            { ephemeral: true },
+          );
+          copilot.session.emit("session.fusion_completed", {
+            fusionId: "s",
+            pattern: "single",
+            finalSourcePhaseId: null,
+            outcome: "degraded",
+            finalSourceModel: "fallback",
+          });
+          copilot.session.idle();
+          copilot.session.emit("system.notification", {
+            content: "done",
+            kind: { type: "agent_idle" },
+          });
+          copilot.session.emit("assistant.message", {
+            messageId: "held",
+            content: "Second background result",
+            model: "background",
+          });
+          copilot.session.idle();
+          yield* (yield* ProviderContinuationRequests).take;
+          copilot.onSend = (session, message) => {
+            session.emit("user.message", {
+              content: message.prompt,
+              clientTurnId: message.clientTurnId,
+              delivery: "idle",
+            });
+            session.emit("assistant.message", {
+              messageId: "own",
+              content: "Answer",
+              model: "own",
+            });
+            session.emit("user.message", { content: "Follow up", delivery: "queued" });
+            session.emit("assistant.message", {
+              messageId: "later",
+              content: "Queued",
+              model: "later",
+            });
+            session.emit(
+              "assistant.usage",
+              { model: "later", inputTokens: 3 },
+              { ephemeral: true },
+            );
+            session.idle();
+          };
+          yield* thread.turn("Ask");
+          assert.deepEqual(notices(harness), [
+            "Copilot Fusion selected fallback.",
+            "Copilot selected background.",
+            "Copilot selected own.",
+            "Copilot selected later.",
+          ]);
+          const completed = harness.providerTurns().at(-1);
+          assert.equal(completed?.model, "later");
+          assert.equal(completed?.turnTokenUsage?.inputTokens, 5);
+        }),
+      ),
+    );
+
+    it.effect(
+      "identifies Auto answers by message or matching call without changing the selection",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, harness, thread } = yield* open({});
+            vi.spyOn(copilot.client, "models").mockResolvedValue([
+              { id: "second", name: "Second Model", capabilities: { limits: {} } },
+            ]);
+            copilot.onSend = (session, message) => {
+              session.readPrompt(message);
+              session.emit("session.auto_mode_resolved", {
+                chosenModel: "first",
+                candidateModels: ["other"],
+              });
+              session.emit("assistant.message", {
+                messageId: "next",
+                content: "Another",
+                model: "second",
+              });
+              session.emit(
+                "assistant.usage",
+                { model: "background" },
+                { agentId: "child", ephemeral: true },
+              );
+              session.idle();
+            };
+            yield* thread.turn("Again");
+            assert.equal(harness.providerTurns().at(-1)?.model, "second");
+            assert.equal(notices(harness).at(-1), "Copilot selected Second Model.");
+            copilot.onSend = (session, message) => {
+              session.readPrompt(message);
+              session.emit(
+                "assistant.usage",
+                { apiCallId: "a", model: "writer" },
+                { ephemeral: true },
+              );
+              session.emit("assistant.message", {
+                messageId: "reply",
+                content: "Ready",
+                apiCallId: "a",
+              });
+              session.emit(
+                "assistant.usage",
+                { apiCallId: "b", model: "unrelated" },
+                { ephemeral: true },
+              );
+              session.idle();
+            };
+            yield* thread.turn("Same route");
+            assert.equal(notices(harness).at(-1), "Copilot selected writer.");
+            copilot.onSend = (session, message) => session.reply(message, "No attribution");
+            yield* thread.turn("Last");
+            assert.isUndefined(harness.providerTurns().at(-1)?.model);
+            assert.lengthOf(notices(harness), 2);
+            assert.isFalse(
+              harness.events().some((event) => event.type === "thread_model_selection.updated"),
+            );
+          }),
+        ),
+    );
+
+    it.effect.each(["tagged", "single", "matching call"] as const)(
+      "excludes synthetic routing IDs from the answer model (%s)",
+      (scenario) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { harness, thread } = yield* open({
+              onSend: (session, message) => {
+                session.readPrompt(message);
+                const route = { fusionId: "f", syntheticModel: "router-v2" };
+                session.emit("assistant.message", {
+                  messageId: "answer",
+                  content: "Ready",
+                  model: route.syntheticModel,
+                  apiCallId: "call",
+                  ...(scenario === "tagged"
+                    ? { fusion: { ...route, pattern: "cascade", commitId: "c" } }
+                    : {}),
+                });
+                if (scenario === "matching call") {
+                  session.emit(
+                    "assistant.usage",
+                    { apiCallId: "call", model: "writer" },
+                    { ephemeral: true },
+                  );
+                }
+                if (scenario !== "tagged") {
+                  session.emit("session.fusion_completed", {
+                    ...route,
+                    pattern: "single",
+                    finalSourcePhaseId: null,
+                    outcome: "degraded",
+                    finalSourceModel: null,
+                  });
+                }
+                session.idle();
+              },
+            });
+            const { turn } = yield* thread.turn("Check");
+            assert.equal(harness.assistantText(turn), "Ready");
+            const known = scenario === "matching call";
+            assert.equal(harness.providerTurns().at(-1)?.model, known ? "writer" : undefined);
+            assert.deepEqual(notices(harness), known ? ["Copilot Fusion selected writer."] : []);
+          }),
+        ),
+    );
+
+    it.effect("streams a phase-free Single without waiting for a commit", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, thread } = yield* open({
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              const fusion = { fusionId: "single", pattern: "single", sourceModel: "writer" };
+              session.emit(
+                "assistant.message_delta",
+                { messageId: "answer", deltaContent: "Ready", fusion },
+                { ephemeral: true },
+              );
+              session.emit("assistant.message", { messageId: "answer", content: "Ready", fusion });
+              session.idle();
+            },
+          });
+          const { turn } = yield* thread.turn("Check");
+          assert.equal(harness.assistantText(turn), "Ready");
+          assert.equal(harness.providerTurns().at(-1)?.model, "writer");
+          assert.equal((yield* thread.readSnapshot()).messages.at(-1)?.text, "Ready");
         }),
       ),
     );

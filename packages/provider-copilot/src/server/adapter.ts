@@ -66,6 +66,7 @@ import {
   type CopilotLane,
   type CopilotSubagent,
 } from "./projection.ts";
+import { isCopilotDraft, makeCopilotRouting } from "./routing.ts";
 import {
   copilotAgentMode,
   copilotPermissionMode,
@@ -220,6 +221,7 @@ interface ActiveTurn {
   /** Copilot's own id for each message sent, the only one it gives for a message it refuses. */
   readonly sent: Map<string, SentMessage>;
   readonly models: Set<string>;
+  routing: ReturnType<typeof makeCopilotRouting> | undefined;
   readonly taskCalls: Map<string, CopilotEventOf<"tool.execution_start">["data"]>;
   usage:
     | {
@@ -718,6 +720,20 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         });
       });
 
+      let listedModels: ReadonlyArray<CopilotModel> = [];
+      const modelName = (model: string) => {
+        const checked = options.getModels?.();
+        const catalog = checked?.length ? checked : listedModels;
+        return catalog.find((known) => known.id === model)?.name ?? model;
+      };
+
+      const publishAnswer = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        const answer = turn.routing?.resolve(modelName);
+        if (!answer) return;
+        yield* projection.emitNotice(turn.lane, `routing:${answer.id}`, answer.message, "info");
+        return answer.model;
+      });
+
       const publishTurn = Effect.fnUntraced(function* (
         state: ThreadState,
         turn: ActiveTurn,
@@ -726,6 +742,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const now = yield* DateTime.now;
         const { usage } = turn;
         const settled = status !== "running";
+        const model = status === "completed" ? yield* publishAnswer(turn) : undefined;
         yield* emit({
           type: "provider_turn.updated",
           driver: COPILOT_PROVIDER,
@@ -736,6 +753,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             nodeId: turn.input.rootNodeId,
             runAttemptId: turn.input.attemptId,
             nativeTurnRef: nativeRef(turn.nativeTurnId),
+            ...(model ? { model } : {}),
             ordinal: turn.input.providerTurnOrdinal,
             status,
             startedAt: turn.startedAt,
@@ -1152,15 +1170,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       /** Output every agent produces the same way, the root one and its subagents. */
       const handleOutput = Effect.fnUntraced(function* (lane: CopilotLane, event: CopilotEvent) {
         // Fusion can still discard a draft; the one it picks arrives whole. Its tools ran either way.
-        if (
-          event.ephemeral === true &&
-          "fusion" in event.data &&
-          event.data.fusion !== undefined &&
-          event.data.fusion.commitId == null &&
-          !event.type.startsWith("tool.")
-        ) {
-          return;
-        }
+        if (isCopilotDraft(event) && !event.type.startsWith("tool.")) return;
         switch (event.type) {
           case "assistant.message_delta":
             return yield* appendText(
@@ -1408,12 +1418,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           modelChange: { from: modelSelection.model, to: data.newModel },
           changes: [],
         });
-        const name = (model: string) =>
-          (options.getModels?.() ?? []).find((known) => known.id === model)?.name ?? model;
         yield* projection.emitNotice(
           turn.lane,
           id,
-          `GitHub Copilot switched from ${name(from)} to ${name(data.newModel)} because ${reason}.`,
+          `GitHub Copilot switched from ${modelName(from)} to ${modelName(data.newModel)} because ${reason}.`,
         );
       });
 
@@ -1422,6 +1430,19 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         turn: ActiveTurn,
         event: CopilotEvent,
       ) {
+        // A held background reply can end without a user message. Queued prompts can start without idle.
+        const intermediateIdle =
+          event.type === "assistant.idle" && (!turn.prompted || turn.compacting);
+        const freshPrompt =
+          event.type === "user.message" &&
+          (event.data.delivery === "queued" ||
+            event.data.delivery === "idle" ||
+            (event.data.delivery === undefined && event.data.clientTurnId === turn.nativeTurnId));
+        if (turn.routing && (intermediateIdle || freshPrompt)) {
+          yield* publishAnswer(turn);
+          turn.routing = makeCopilotRouting();
+        }
+        turn.routing?.observe(event);
         // The turn goes on, so the last error was one Copilot recovered from.
         if (WORK_EVENTS.has(event.type)) {
           turn.failure = undefined;
@@ -1486,7 +1507,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           }
           case "assistant.idle":
             // Work begun before the prompt ends with its own idle.
-            if (!turn.prompted || turn.compacting) return;
+            if (intermediateIdle) return;
             // Copilot runs a steer that came too late as the next prompt, which still answers it.
             if (turn.unreadSteers.size > 0 && !turn.interrupted) {
               const late = [...turn.unreadSteers];
@@ -1886,7 +1907,6 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         }),
       );
 
-      let listedModels: ReadonlyArray<CopilotModel> = [];
       /** A thread can start before the status check has read the catalog, or after it failed to. */
       const readModels = Effect.gen(function* () {
         const checked = options.getModels?.() ?? [];
@@ -2637,6 +2657,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           unreadSteers: new Set(),
           sent: new Map(),
           models: new Set(),
+          routing:
+            copilotModel(turnInput.modelSelection) === COPILOT_AUTO_MODEL
+              ? makeCopilotRouting()
+              : undefined,
           taskCalls: new Map(),
           usage: undefined,
           todoRevision: 0,
@@ -3114,7 +3138,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             const now = yield* DateTime.now;
             const messages = history.flatMap(
               (event): ReadonlyArray<OrchestrationV2ConversationMessage> => {
-                if (event.agentId !== undefined) return [];
+                if (event.agentId !== undefined || isCopilotDraft(event)) return [];
                 if (event.type !== "user.message" && event.type !== "assistant.message") return [];
                 const text = event.data.content;
                 if (text.trim().length === 0) return [];

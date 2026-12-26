@@ -293,7 +293,7 @@ export interface CopilotClientHandle {
   readonly models: () => Promise<ReadonlyArray<CopilotModel>>;
   /** The user's own models, which need no GitHub account. `models` includes them. */
   readonly ownModels: () => Promise<ReadonlyArray<CopilotModel>>;
-  /** The tiers of the Auto model that Copilot shows this account, including ones its plan lacks. */
+  /** All Auto tiers reported for the account, including hidden and disabled tiers. */
   readonly autoTiers: () => Promise<ReadonlyArray<CopilotAutoTier>>;
   readonly quota: () => Promise<CopilotQuota>;
   readonly skills: (cwd: string) => Promise<ReadonlyArray<CopilotSkill>>;
@@ -974,11 +974,10 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
     ownModels,
     autoTiers: async () => {
       const { auto } = await client.rpc.models.list({});
-      return (auto?.tiers ?? []).flatMap((tier) =>
-        tier.status?.pickerVisible !== false && (tier.type === "auto" || tier.type === "fusion")
-          ? [{ ...tier, isDefault: tier.id === auto?.defaultTier }]
-          : [],
-      );
+      return (auto?.tiers ?? []).map((tier) => ({
+        ...tier,
+        isDefault: tier.id === auto?.defaultTier,
+      }));
     },
     quota: () => client.rpc.account.getQuota({}),
     skills: async (cwd) => (await client.rpc.skills.discover({ projectPaths: [cwd] })).skills,
