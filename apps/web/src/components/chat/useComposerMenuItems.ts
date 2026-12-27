@@ -84,6 +84,7 @@ export function useComposerMenuItems({
   sideChatAvailable,
   sideChatDisabledReason,
   freshSessionAvailable,
+  offersScheduling,
   forkAvailable,
   secretAvailable,
   compactSlashCommandAvailable,
@@ -107,6 +108,7 @@ export function useComposerMenuItems({
   readonly sideChatAvailable: boolean;
   readonly sideChatDisabledReason: string | null;
   readonly freshSessionAvailable: boolean;
+  readonly offersScheduling: boolean;
   readonly forkAvailable: boolean;
   readonly secretAvailable: boolean;
   readonly compactSlashCommandAvailable: boolean;
@@ -358,6 +360,7 @@ export function useComposerMenuItems({
         selectedProviderSkills,
         selectedProvider,
         showSkillsInSlashMenu,
+        offersScheduling ? messages : undefined,
       ).map((command) => ({
         id: `provider-slash-command:${selectedProvider}:${command.name}`,
         type: "provider-slash-command" as const,

@@ -5,8 +5,11 @@ import { msg } from "gt-i18n";
 
 import { providerClients } from "../providerClients.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
+import { isScheduleCommand } from "./composerSchedule.ts";
 import type { PendingThreadRequests } from "./threadRequests.ts";
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
+
+export { isScheduleCommand, scheduleComposerPrompt } from "./composerSchedule.ts";
 
 export const FORK_UNAVAILABLE = msg("Cannot fork from the last response.");
 
@@ -106,10 +109,12 @@ export function composerRunsDraftLocally(
     readonly sideChat: boolean;
     readonly usageLimits: boolean;
     readonly codexFeedback: boolean;
+    readonly scheduling: boolean;
     readonly fork: boolean;
   },
 ): boolean {
   if (input.sideChat && parseSideChatCommand(input.text) !== null) return true;
+  if (input.scheduling && isScheduleCommand(input.text, input.driver)) return true;
   if (!input.holdsOnlyText) return false;
   const commandText = input.commandText ?? input.text;
   return (

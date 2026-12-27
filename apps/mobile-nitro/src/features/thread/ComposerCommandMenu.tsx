@@ -342,6 +342,8 @@ function slashItems(input: {
       resolveProviderSlashCommandsForCwd(input.provider, input.cwd),
       visibleSkills,
       input.provider.driver,
+      true,
+      input.local.offersScheduling ? resolve : undefined,
     );
     for (const command of commands) {
       if (!foldSearchText(command.name).includes(query)) continue;

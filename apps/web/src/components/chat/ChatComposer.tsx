@@ -887,6 +887,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const activePendingIsResponding = !holdingUserInput && incomingPendingIsResponding;
   const isLiteralPendingAnswer = activePendingProgress?.activeQuestion?.initialAnswer !== undefined;
   const isEditingQueuedMessage = editingQueuedAttachments !== null;
+  const hasShownApprovals = pendingApprovals.some(
+    (approval) => !heldRequestIds.has(approval.requestId),
+  );
+  const acceptsSchedule =
+    !isEditingQueuedMessage && !hasShownApprovals && activePendingProgress === null;
   const applyThreadModelPick = useApplyThreadModelPick();
   const composerDraft = useComposerThreadDraft(composerDraftTarget);
   const composerDraftTargetKeyRef = useRef("");
@@ -1192,8 +1197,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ? gt`Attach the interrupted file again or remove it`
           : gt`Attach the interrupted files again or remove them`
         : // A plain send waits for its uploads. Answers and approval redirects need them first.
-          questionAttachmentTarget ||
-            pendingApprovals.some((approval) => !heldRequestIds.has(approval.requestId))
+          questionAttachmentTarget || hasShownApprovals
           ? attachmentUploadBlockReason(
               {
                 imageIds: [...composerImages, ...composerFiles].map((attachment) => attachment.id),
@@ -1602,6 +1606,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     forkAvailable: props.onForkLatest !== undefined,
     secretAvailable: canStorePastedSecrets && !requiresSelections,
     freshSessionAvailable: props.onFreshSession !== undefined,
+    offersScheduling: routeKind === "server" && canOperateThread && acceptsSchedule,
     compactSlashCommandAvailable,
     slashCommandAtPromptStart,
     selectedProvider,
@@ -1645,11 +1650,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isComposerApprovalState = activePendingApproval !== null;
   // A send declines the approvals shown here to redirect the agent, so it steers the waiting
   // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
-  const followUpBehavior = pendingApprovals.some(
-    (approval) => !heldRequestIds.has(approval.requestId),
-  )
-    ? "steer"
-    : settings.followUpBehavior;
+  const followUpBehavior = hasShownApprovals ? "steer" : settings.followUpBehavior;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const isChoiceOnlyPendingQuestion =
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
@@ -3573,6 +3574,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     usageLimits:
       props.onUsageLimitsCommand !== undefined && !composerDraftHasNonPromptContent(composerDraft),
     codexFeedback: codexFeedbackOffered,
+    scheduling: acceptsSchedule,
     fork:
       !isEditingQueuedMessage &&
       pendingApprovals.length === 0 &&

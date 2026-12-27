@@ -81,6 +81,12 @@ If your company manages Copilot, its [managed settings](https://docs.github.com/
 - Use `/blame` with a description, pull request, or commit to trace a change through Git history and linked Copilot sessions.
 - Send `/chronicle` to see the commands your CLI supports. Try `/chronicle search retry logic` to find past discussions or `/chronicle standup` to summarize recent work.
 
+## Schedule a prompt
+
+In an existing GitHub Copilot thread, send a text-only command such as `/after 30s Check the build` to run once, or `/every 15m Summarize new failures` to repeat. `/loop` works like `/every`. Use a positive whole number followed by `s`, `m`, `h`, or `d`. Repeats must be at least one minute apart.
+
+T3 Code saves the task on the thread’s server. When it’s due, the prompt joins the same thread’s queue and uses the thread’s current model and permissions. You can disconnect a client, but the [host server](./remote-access.md#t3-connect-recommended) needs to stay running for tasks to run on time. Use [Settings → Scheduled tasks](./project-settings.md#scheduled-tasks-and-webhooks) to check, pause, edit, or delete it. **Stop** ends a running turn and leaves the schedule in place.
+
 ## Coming from the ACP Registry
 
 A Copilot agent you added from the ACP Registry keeps working, along with its threads. **Add provider** now offers this dedicated provider instead. The two don't share threads, so start new threads on **GitHub Copilot** to switch.

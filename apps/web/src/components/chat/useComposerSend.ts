@@ -129,6 +129,8 @@ import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
 import {
   FORK_UNAVAILABLE,
+  isScheduleCommand,
+  scheduleComposerPrompt,
   resolveFreshSessionCommand,
   type ComposerDispatchMode,
   type ForkLatest,
@@ -632,6 +634,43 @@ export function useComposerSend(input: ComposerSendInput) {
         }),
         id: `chat-send-environment-unavailable:${toastSlot}`,
       });
+      return;
+    }
+    if (
+      sendCtx &&
+      !directAnnotation &&
+      !queuedRunEdit.isEditing &&
+      sendCtx.shownPendingApprovalIds.length === 0 &&
+      isScheduleCommand(promptAtSend, sendCtx.selectedProvider)
+    ) {
+      sendInFlightRef.current = true;
+      const result = await scheduleComposerPrompt(
+        appAtomRegistry,
+        serverEnvironment,
+        {
+          text: promptAtSend,
+          thread: isServerThread ? activeThread : null,
+          connected: !activeEnvironmentUnavailable,
+          holdsOnlyText:
+            sendCtx.multipleModelSelections === null &&
+            !draftHasNonPromptContent(composerDraftTarget) &&
+            countPreparingComposerImages(composerTargetKey(composerDraftTarget)) === 0,
+          creationSource: "web",
+        },
+        m,
+      ).finally(() => {
+        sendInFlightRef.current = false;
+      });
+      if (result.saved) {
+        const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+        if (draft?.prompt === promptAtSend) {
+          setComposerDraftPrompt(composerDraftTarget, "");
+          if (isCurrentRouteThread() && promptRef.current === promptAtSend) writeToEditor("");
+        }
+      }
+      toastManager.add(
+        stackedThreadToast({ type: result.saved ? "success" : "warning", title: result.message }),
+      );
       return;
     }
     // Where side chats are unavailable, `/side` text can still be a literal answer.
