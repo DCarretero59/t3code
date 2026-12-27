@@ -227,9 +227,9 @@ function decide(files, packages, full) {
     }
   }
 
-  const tested = packages.filter(
-    (pkg) => pkg.hasTest && !OWN_TEST_JOB.has(pkg.name) && affected.has(pkg.name),
-  );
+  const tested = packages
+    .filter((pkg) => pkg.hasTest && !OWN_TEST_JOB.has(pkg.name) && affected.has(pkg.name))
+    .map((pkg) => pkg.name);
   const has = (name) => affected.has(name);
   const desktopLaunch =
     everything ||
@@ -244,7 +244,11 @@ function decide(files, packages, full) {
       desktop_launch: desktopLaunch,
       test: tested.length > 0,
       // Empty means every package the Test job covers.
-      test_packages: everything ? "" : tested.map((pkg) => pkg.name).join(" "),
+      test_packages: everything ? "" : tested.join(" "),
+      split_test:
+        tested.length > 2 &&
+        tested.includes("@t3tools/mobile") &&
+        tested.includes("@t3tools/client-runtime"),
       test_web: has("@t3tools/web"),
       test_server: has("t3"),
       rust: everything || rust,
