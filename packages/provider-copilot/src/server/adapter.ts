@@ -1112,8 +1112,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       ) {
         if (state.turn !== turn) return;
         yield* cancelTurnRequests(turn);
+        // Background agents outlive a failed answer, but not the Copilot process.
+        const keepsAgents = !lost && (turn.preserveBackgroundAgents || status === "failed");
         if (status !== "completed" && state.retired === null) {
-          yield* settleAgents(state, "interrupted", turn.lane, turn.preserveBackgroundAgents);
+          yield* settleAgents(state, "interrupted", turn.lane, keepsAgents);
         }
         yield* projection.settleLane(turn.lane, status);
         if (turn.compaction !== undefined) {
@@ -1153,7 +1155,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           runOrdinal: turn.input.runOrdinal,
           threadDisposition: "reusable" as const,
           ...retainedRequests(turn),
-          ...((turn.preserveBackgroundAgents || state.retired !== null) &&
+          ...((keepsAgents || state.retired !== null) &&
           [...state.agents.values()].some((agent) => agent.parent === turn.lane)
             ? { childTurnsContinue: true as const }
             : {}),
@@ -1946,6 +1948,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                   : {}),
               }
             : null,
+          failed ? yield* host.settings.get.pipe(Effect.orElseSucceed(() => undefined)) : undefined,
         );
       });
 
