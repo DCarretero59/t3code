@@ -61,6 +61,8 @@ If your company manages Copilot, its [managed settings](https://docs.github.com/
 
 ## Work with threads
 
+- **Retry a failed message**. If Copilot reports HTTP 503, a sign-in error, or an unavailable model, T3 Code keeps the error in the thread. Sign in or choose another model if needed, then send the message again. T3 Code never resends it automatically.
+- **Refresh a connection**. Once background work and approvals finish, your next message starts a fresh Copilot process after one of these errors.
 - **Steering**: A follow-up joins the running turn. If a command is running, Copilot moves it to the background and keeps it going.
 - **Background agents**: When an agent Copilot left running finishes, its result arrives as a new turn. **Stop** also ends those agents.
 - **Fork, rewind, and `/compact`** are supported. Add instructions after `/compact` to say what the summary should keep.

@@ -789,6 +789,8 @@ export const layerWithOptions = (
         );
         const startedAt =
           override === undefined && canResume ? yield* Clock.currentTimeMillis : undefined;
+        const requested =
+          providerThreadId === undefined ? runtime.idleRelease?.requested() : undefined;
         const wait = Effect.gen(function* () {
           yield* Effect.sleep(Duration.millis(timeout));
           while (true) {
@@ -798,6 +800,7 @@ export const layerWithOptions = (
             if (startedAt === undefined || !policy || !isViewed(entry, providerThreadId)) break;
             // A requested update closes this process anyway, so a viewer no longer keeps it warm.
             if (requestIdleRelease && (yield* Deferred.isDone(requestIdleRelease))) break;
+            if (requested && (yield* Deferred.isDone(requested))) break;
             const remaining = startedAt + policy.timeoutMs - (yield* Clock.currentTimeMillis);
             if (remaining <= 0) break;
             const invalidated = yield* policy.invalidated.pipe(
@@ -807,15 +810,16 @@ export const layerWithOptions = (
           }
           return true;
         });
-        let update = requestIdleRelease;
+        let update = requestIdleRelease && Deferred.await(requestIdleRelease);
+        if (requested) {
+          const stale = Deferred.await(requested);
+          update = update ? Effect.raceFirst(update, stale) : stale;
+        }
         do {
           const ready =
             update === undefined
               ? yield* wait
-              : yield* Effect.raceFirst(
-                  wait,
-                  Deferred.await(update).pipe(Effect.as("update" as const)),
-                );
+              : yield* Effect.raceFirst(wait, update.pipe(Effect.as("update" as const)));
           if (!ready) return;
           // Keep listening across timer retries, but consume the update only once while pinned.
           if (ready === "update") update = undefined;
@@ -2207,12 +2211,11 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
-          const hasPendingRuntimeWork =
-            probedRuntime.hasPendingBackgroundWork === undefined
-              ? false
-              : yield* probedRuntime.hasPendingBackgroundWork.pipe(
-                  Effect.catchCause(() => Effect.succeed(false)),
-                );
+          const pendingRuntimeWork = Effect.gen(function* () {
+            if (probedRuntime.idleRelease && (yield* probedRuntime.idleRelease.pinned)) return true;
+            return yield* probedRuntime.hasPendingBackgroundWork ?? Effect.succeed(false);
+          }).pipe(Effect.catchCause(() => Effect.succeed(false)));
+          const hasPendingRuntimeWork = yield* pendingRuntimeWork;
           const runtimeProcessBound =
             hasPendingRuntimeWork && probedRuntime.backgroundTasksEndWithProcess === true;
           // Closing a session stops its agent scope and descendant tracker, which would kill a
@@ -2286,12 +2289,14 @@ export const layerWithOptions = (
               }),
             { discard: true },
           );
-          // Adapter probes yield; guard busyTurns and idleFiber atomically when removing the entry.
+          // A reply can arrive during port discovery without changing busyTurns or the idle fiber.
+          const recheck = probedRuntime.idleRelease && probedRuntime.backgroundTasksEndWithProcess;
           yield* releaseEntry({
             providerSessionId: input.providerSessionId,
             reason: "idle_timeout",
-            cancelIdleFiber: false,
+            cancelIdleFiber: (yield* Effect.fiber) !== input.idleFiber,
             onlyIfIdleFiber: input.idleFiber,
+            ...(recheck ? { keepIf: pendingRuntimeWork } : {}),
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
@@ -2302,6 +2307,9 @@ export const layerWithOptions = (
             // The session has left the live map, so a Stop here would leave its process running.
             Effect.uninterruptible,
           );
+          if (recheck && (yield* Ref.get(sessions)).get(key)?.idleFiber === input.idleFiber) {
+            return "retry";
+          }
         },
       );
 
@@ -2316,8 +2324,7 @@ export const layerWithOptions = (
         }).pipe(Effect.catchCause(() => Effect.succeed(true)));
 
       // After a network change an agent waits minutes for an answer on its dead connection. This runs
-      // the idle release now, with its guards for background work and dev servers. The timer it
-      // overtakes may be releasing already, so it is left to find its work done.
+      // the idle release now, with its guards for background work and dev servers.
       const dropIdleConnection = Effect.fn("ProviderSessionManager.dropIdleConnection")(function* (
         entry: LiveSessionEntry,
         threadId: ThreadId,
@@ -2353,7 +2360,7 @@ export const layerWithOptions = (
       // frequent, so keep this untraced.
       const scheduleIdleReleaseInternal = Effect.fnUntraced(function* (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: { readonly providerActivity?: boolean; readonly streaming?: boolean },
       ) {
         const key = sessionKey(providerSessionId);
         const current = yield* Ref.get(sessions);
@@ -2361,6 +2368,15 @@ export const layerWithOptions = (
         if (entry === undefined || entry.busyTurns.size > 0) {
           return;
         }
+
+        // Streaming output cannot end a process-bound task. Probe again when it settles.
+        if (
+          options?.streaming &&
+          entry.pinnedSinceMs !== null &&
+          entry.runtime.backgroundTasksEndWithProcess &&
+          entry.runtime.idleRelease
+        )
+          return;
 
         // A pending update can skip the timer. Register the checking fiber before it can release.
         yield* Effect.gen(function* () {
@@ -2380,12 +2396,17 @@ export const layerWithOptions = (
           });
           if (previous === undefined) return;
           yield* cancelIdleFiber(previous);
-          yield* checkWhenIdle(
-            entry.runtime,
-            releaseIfStillIdle({ providerSessionId, idleFiber }),
-            undefined,
-            entry.requestIdleRelease,
-          );
+          const release = releaseIfStillIdle({ providerSessionId, idleFiber });
+          // A runtime can request release between open and markBusy, even during its own launch.
+          const check = entry.runtime.idleRelease
+            ? sessionOpen.withLock(
+                providerSessionId,
+                Effect.suspend(() =>
+                  entry.openScopes.size === 0 ? release : Effect.succeed("retry" as const),
+                ),
+              )
+            : release;
+          yield* checkWhenIdle(entry.runtime, check, undefined, entry.requestIdleRelease);
         }).pipe(Effect.forkIn(layerScope, { startImmediately: true }));
       });
 
@@ -2394,7 +2415,7 @@ export const layerWithOptions = (
 
       const touchActivity = (
         providerSessionId: ProviderSessionId,
-        options?: { readonly providerActivity?: boolean },
+        options?: { readonly providerActivity?: boolean; readonly streaming?: boolean },
       ) =>
         withActivityError(
           providerSessionId,
@@ -3679,7 +3700,10 @@ export const layerWithOptions = (
             }
             return observeActivity(
               entry.runtime.providerSessionId,
-              touchActivity(entry.runtime.providerSessionId, { providerActivity: true }),
+              touchActivity(entry.runtime.providerSessionId, {
+                providerActivity: true,
+                streaming: true,
+              }),
             );
           }),
         );
@@ -3928,7 +3952,15 @@ export const layerWithOptions = (
                       )
                     : metadataOnly
                       ? Effect.void
-                      : touchActivity(entry.runtime.providerSessionId, { providerActivity: true }),
+                      : touchActivity(entry.runtime.providerSessionId, {
+                          providerActivity: true,
+                          streaming:
+                            event.type === "message.updated" ||
+                            (event.type === "turn_item.updated" &&
+                              isOrchestrationV2WorkActive(event.turnItem.status)) ||
+                            (event.type === "node.updated" &&
+                              isOrchestrationV2WorkActive(event.node.status)),
+                        }),
                 ),
               ),
             );
@@ -4080,10 +4112,22 @@ export const layerWithOptions = (
             input.providerSessionId,
             Effect.gen(function* () {
               const openScope = yield* Effect.scope;
-              const holdOpen = ({ openScopes }: LiveSessionEntry) =>
+              const holdOpen = ({ openScopes, runtime }: LiveSessionEntry) =>
                 Effect.acquireRelease(
                   Effect.sync(() => openScopes.add(openScope)),
-                  () => Effect.sync(() => openScopes.delete(openScope)),
+                  () =>
+                    Effect.gen(function* () {
+                      openScopes.delete(openScope);
+                      if (
+                        openScopes.size === 0 &&
+                        runtime.idleRelease &&
+                        (yield* Deferred.isDone(runtime.idleRelease.requested())) &&
+                        (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId))
+                          ?.runtime === runtime
+                      ) {
+                        yield* scheduleIdleReleaseInternal(input.providerSessionId);
+                      }
+                    }),
                 );
               const cwd = input.runtimePolicy.cwd;
               if (cwd !== null) {
@@ -4126,19 +4170,33 @@ export const layerWithOptions = (
                 // A session that is kept waits this once, then has a new connection.
                 existing?.internetAddressByThread.set(input.threadId, dead ? now : last);
               }
-              if (existing?.runtime.programReplaced && (yield* existing.runtime.programReplaced)) {
-                // Read again: a turn or activity can have changed the entry during the file check.
-                const latest = (yield* Ref.get(sessions)).get(key);
-                const openedElsewhere = [...(latest?.openScopes ?? [])].some(
-                  (scope) => scope !== openScope,
-                );
-                if (latest && latest.idleFiber !== null && !openedElsewhere) {
-                  yield* releaseIfStillIdle({
-                    providerSessionId: input.providerSessionId,
-                    idleFiber: latest.idleFiber,
-                  });
-                }
+              if (
+                (existing?.runtime.idleRelease &&
+                  (yield* Deferred.isDone(
+                    existing.runtime.idleRelease.requested(input.modelSelection),
+                  ))) ||
+                (existing?.runtime.programReplaced && (yield* existing.runtime.programReplaced))
+              ) {
+                // Activity can replace the idle timer during the probe. Check its replacement
+                // only while the same runtime is idle and no other open has claimed it.
+                const runtime = existing.runtime;
                 existing = (yield* Ref.get(sessions)).get(key);
+                for (let attempt = 0; attempt < 2; attempt++) {
+                  if (
+                    existing?.runtime !== runtime ||
+                    existing.idleFiber === null ||
+                    existing.busyTurns.size > 0 ||
+                    [...existing.openScopes].some((scope) => scope !== openScope)
+                  )
+                    break;
+                  const idleFiber = existing.idleFiber;
+                  const pinned = yield* releaseIfStillIdle({
+                    providerSessionId: input.providerSessionId,
+                    idleFiber,
+                  });
+                  existing = (yield* Ref.get(sessions)).get(key);
+                  if (pinned === "retry" || existing?.idleFiber === idleFiber) break;
+                }
               }
               // An exclusive runtime can capture its launch directory for later native restarts.
               // Shared sessions may legitimately serve threads in different directories.

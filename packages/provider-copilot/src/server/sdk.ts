@@ -475,14 +475,13 @@ function failureReason(cause: unknown): CopilotSdkError["reason"] {
   return "request_failed";
 }
 
+const sdkError = (operation: string, cause: unknown) =>
+  isCopilotSdkError(cause)
+    ? cause
+    : new CopilotSdkError({ operation, reason: failureReason(cause), cause });
+
 export const copilotCall = <A>(operation: string, call: () => Promise<A>) =>
-  Effect.tryPromise({
-    try: call,
-    catch: (cause) =>
-      isCopilotSdkError(cause)
-        ? cause
-        : new CopilotSdkError({ operation, reason: failureReason(cause), cause }),
-  });
+  Effect.tryPromise({ try: call, catch: (cause) => sdkError(operation, cause) });
 
 /** Accepts Copilot's own review of a request, recorded as such rather than as the user's answer. */
 export const acceptAssistedApproval = async (): Promise<CopilotPermissionResult> =>
@@ -595,22 +594,35 @@ interface OpenedSession {
   readonly registerModel: (model: string) => Promise<void>;
 }
 
+// A switch can run inside create or resume, and its setup calls can fail with the same text.
+async function modelRpc<A>(operation: string, call: () => Promise<A>) {
+  try {
+    return await call();
+  } catch (cause) {
+    throw sdkError(operation, cause);
+  }
+}
+
 const switchModel = async (
   session: SdkSession,
   model: string,
   options: Parameters<CopilotSessionHandle["switchModel"]>[1],
 ) => {
   if (needsExperimentalMode(options.autoTier ?? undefined)) {
-    await session.rpc.options.update({ experiments: { enableExperimentalMode: true } });
+    await modelRpc("options.update", () =>
+      session.rpc.options.update({ experiments: { enableExperimentalMode: true } }),
+    );
   }
-  const { status } = await session.rpc.model.switchTo({
-    modelId: model,
-    ...options,
-    // Left out, the previous model's effort would stay.
-    reasoningEffort: options.reasoningEffort ?? null,
-    // Without a decision, a conversation too large for the new model stays on the old one.
-    compactionDecision: "compact",
-  });
+  const { status } = await modelRpc("model.switch", () =>
+    session.rpc.model.switchTo({
+      modelId: model,
+      ...options,
+      // Left out, the previous model's effort would stay.
+      reasoningEffort: options.reasoningEffort ?? null,
+      // Without a decision, a conversation too large for the new model stays on the old one.
+      compactionDecision: "compact",
+    }),
+  );
   if (status !== "applied" && status !== "unchanged") {
     throw new Error("GitHub Copilot did not switch to the chosen model.");
   }
@@ -920,11 +932,13 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
         : saved.providers
             .map(({ provider }) => provider)
             .filter(({ name }) => name === model.provider);
-      await session.rpc.provider.add({
-        // The runtime takes every saved type; the SDK's types leave out `local_model`.
-        providers: added as SessionProviders,
-        models: [model],
-      });
+      await modelRpc("provider.add", () =>
+        session.rpc.provider.add({
+          // The runtime takes every saved type; the SDK's types leave out `local_model`.
+          providers: added as SessionProviders,
+          models: [model],
+        }),
+      );
       models.add(selected);
       providers.add(model.provider);
     };
