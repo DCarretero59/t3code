@@ -558,6 +558,29 @@ function compactInstructions(message: ProviderAdapter.ProviderAdapterTurnMessage
   return match === null ? undefined : (match[1]?.trim() ?? "");
 }
 
+const initSuppressCall = <A>(
+  operation: "sessions.save" | "commands.invoke",
+  call: () => Promise<A>,
+) =>
+  copilotCall(operation, call).pipe(
+    Effect.timeout(OPEN_TIMEOUT),
+    Effect.mapError((cause) => {
+      // The CLI is already running. ENOENT here can refer to a session or settings file.
+      if (
+        cause._tag === "CopilotSdkError" &&
+        cause.reason !== "request_failed" &&
+        cause.reason !== "not_installed"
+      ) {
+        return cause;
+      }
+      return new CopilotSdkError({
+        operation,
+        reason: operation === "sessions.save" ? "init_suppress_save" : "init_suppress_unconfirmed",
+        cause,
+      });
+    }),
+  );
+
 /** Copilot also accepts a name in another case, and a plugin's skill without the plugin. */
 function knownCommand(known: ReadonlyArray<string>, name: string): string | undefined {
   if (known.includes(name)) return name;
@@ -629,8 +652,8 @@ const expandCommands = Effect.fnUntraced(function* (
   const invoked = local ?? knownCommand(known, command?.[1] ?? "");
   if (invoked !== undefined) {
     yield* offerPrompt;
-    const input = local === "init" ? "suppress" : (command?.[2] ?? "");
-    const response = yield* Effect.result(invokeCommand(invoked, input));
+    if (local === "init") return { kind: "suppress-init" as const };
+    const response = yield* Effect.result(invokeCommand(invoked, command?.[2] ?? ""));
     if (Result.isFailure(response)) {
       const detail = /^Request session\.commands\.invoke failed with message: ([\s\S]+)$/u.exec(
         errorText(response.failure.cause),
@@ -1723,7 +1746,6 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 yield* interruptAnswer(state.session, turn);
               }
               turn.prompted = true;
-              state.persistence = "saved";
               return;
             }
             const steer = [...turn.unreadSteers].find((messageId) => messageId === clientTurnId);
@@ -1984,6 +2006,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         }
         const message = event.type === "user.message" ? event.data : undefined;
         const clientTurnId = message?.clientTurnId;
+        // A hook can refuse a sent prompt before Copilot records it.
+        if (clientTurnId !== undefined && !event.ephemeral) state.persistence = "saved";
         if (clientTurnId !== undefined && state.droppedSteers.delete(clientTurnId)) {
           const { session } = state;
           if (turn?.prompted && !turn.compacting) {
@@ -2211,19 +2235,11 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             if (state.turn !== turn) return;
             state.persistence = saved ? "saved" : "unsaved";
             if (!saved) {
-              if (turn.failure === undefined && sessionCommand(turn.input.message) === "init") {
-                turn.failure = makeProviderFailure({
-                  class: "provider_error",
-                  message:
-                    "GitHub Copilot could not save this session. Send /init suppress again to retry.",
-                });
-              } else {
-                yield* projection.emitNotice(
-                  turn.lane,
-                  "save",
-                  "Copilot could not save this session. You may not be able to resume it.",
-                );
-              }
+              yield* projection.emitNotice(
+                turn.lane,
+                "save",
+                "Copilot could not save this session. You may not be able to resume it.",
+              );
             }
             return yield* settleTurn(state, turn);
           }
@@ -2831,8 +2847,11 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           : yield* copilotCall("agents.discover", () => client.projectAgentServers(config.cwd));
         const models = yield* readModels;
         const programExclusions = (yield* supportsPrograms) ? [] : ["builtin:run_program"];
+        // A replacement session can still be empty after an earlier run in the app thread.
         const neverRan =
-          state.providerThread.firstRunOrdinal === null && state.providerThread.forkedFrom === null;
+          state.persistence === "empty" ||
+          (state.providerThread.firstRunOrdinal === null &&
+            state.providerThread.forkedFrom === null);
         // Events can arrive before the call that opens the session returns.
         state.policy = policy;
         state.applied.permissionMode = "";
@@ -3201,6 +3220,23 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         return state.providerThread;
       });
 
+      const suppressInit = Effect.fnUntraced(function* (
+        state: ThreadState,
+        session: CopilotSessionHandle,
+      ) {
+        // Stop during the save must leave the folder preference unchanged.
+        if (state.persistence !== "saved") {
+          yield* initSuppressCall("sessions.save", () => client.saveSession(state.nativeId));
+          state.persistence = "saved";
+        }
+        return yield* initSuppressCall("commands.invoke", async () => {
+          const result = await session.invokeCommand("init", "suppress");
+          if (result.kind !== "text" || !result.text.trim())
+            throw new Error("Missing /init suppress confirmation");
+          return result;
+        });
+      });
+
       const resolveMessage = Effect.fnUntraced(function* (
         session: CopilotSessionHandle,
         message: ProviderAdapter.ProviderAdapterTurnMessage,
@@ -3341,7 +3377,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           turnInput.onPromptOffer === undefined
             ? Effect.void
             : yield* Effect.cached(turnInput.onPromptOffer);
-        const prompt =
+        const resolved =
           adopts || compacting
             ? undefined
             : yield* resolveMessage(
@@ -3349,6 +3385,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 turnInput.resume === true ? { ...message, text: RESUME_PROMPT } : message,
                 offerPrompt,
               );
+        const prompt =
+          resolved?.kind === "suppress-init" ? yield* suppressInit(state, session) : resolved;
         const { wake } = state;
         const wakeEvent = wakeAnchor(wake);
         const nativeTurnId =

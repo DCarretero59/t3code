@@ -26,6 +26,7 @@ import {
   copilotEnvironmentProvider,
   copilotInstanceEnvironment,
   isCopilotSdkError,
+  type CopilotCommandResult,
   type CopilotMessageOptions,
 } from "./sdk.ts";
 
@@ -1597,23 +1598,21 @@ describe("CopilotAdapter", () => {
       ),
     );
 
-    it.effect("keeps local replies and asks to retry only a failed suppression save", () =>
+    it.effect("saves before suppression but keeps inspection replies when a save fails", () =>
       Effect.scoped(
         Effect.gen(function* () {
           const { copilot, harness, thread } = yield* open({});
-          copilot.commands = {
-            init: () => ({ kind: "text", text: "Suppressed" }),
-            usage: () => ({ kind: "text", text: "Session usage" }),
-          };
+          const init = vi.fn(() => ({ kind: "text" as const, text: "Suppressed" }));
+          copilot.commands = { init, usage: () => ({ kind: "text", text: "Session usage" }) };
           const save = vi.spyOn(copilot.client, "saveSession");
-          save.mockRejectedValueOnce(new Error("Disk full"));
-          const first = yield* thread.turn("/init suppress");
-          assert.equal(first.terminal.status, "failed");
+          save.mockRejectedValueOnce(new Error("ENOENT: session file"));
+          const failure = yield* Effect.flip(thread.startTurn("/init suppress"));
           assert.include(
-            first.terminal.failure?.message ?? "",
-            "Send /init suppress again to retry.",
+            makeProviderFailure({ cause: failure }).message,
+            "preference is unchanged",
           );
-          assert.equal(harness.assistantText(first.turn), "Suppressed");
+          assert.isEmpty(init.mock.calls);
+          assert.notInclude(copilot.session.calls, "send:immediate");
           const previous = copilot.session;
           save.mockRejectedValueOnce(new Error("Disk full"));
           const usage = yield* thread.turn("/usage");
@@ -1633,7 +1632,51 @@ describe("CopilotAdapter", () => {
           assert.equal(copilot.session.sessionId, previous.sessionId);
           assert.equal(retry.terminal.status, "completed");
           assert.equal(save.mock.calls.length, 3);
+          assert.equal(init.mock.calls.length, 1);
+          assert.equal(harness.assistantText(retry.turn), "Suppressed");
           assert.isEmpty(copilot.session.history);
+        }),
+      ),
+    );
+
+    it.effect("times out each /init suppress stage without retrying or sending a prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({});
+          const saving = Promise.withResolvers<void>();
+          const reply = Promise.withResolvers<CopilotCommandResult>();
+          const save = vi.spyOn(copilot.client, "saveSession").mockReturnValueOnce(saving.promise);
+          const init = vi.fn(() => reply.promise);
+          copilot.commands = { init };
+          const attempt = () =>
+            thread.startTurn("/init suppress").pipe(Effect.flip, Effect.forkScoped);
+
+          const first = yield* attempt();
+          yield* TestClock.adjust("30 seconds");
+          const failedSave = yield* Fiber.join(first);
+          assert.include(
+            makeProviderFailure({ cause: failedSave }).message,
+            "preference is unchanged",
+          );
+          saving.resolve();
+          assert.isEmpty(init.mock.calls);
+
+          const second = yield* attempt();
+          yield* TestClock.adjust("30 seconds");
+          const missingReply = yield* Fiber.join(second);
+          assert.include(
+            makeProviderFailure({ cause: missingReply }).message,
+            "safe to send /init suppress again",
+          );
+          assert.equal(init.mock.calls.length, 1);
+          assert.isEmpty(harness.providerTurns());
+
+          copilot.commands = { init: () => ({ kind: "text", text: "Already suppressed" }) };
+          const retry = yield* thread.turn("/init suppress");
+          reply.resolve({ kind: "text", text: "Late reply" });
+          assert.equal(harness.assistantText(retry.turn), "Already suppressed");
+          assert.equal(save.mock.calls.length, 2);
+          assert.notInclude(copilot.session.calls, "send:immediate");
         }),
       ),
     );

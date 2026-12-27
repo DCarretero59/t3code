@@ -344,6 +344,8 @@ export class CopilotSdkError extends Schema.TaggedError<CopilotSdkError>()("Copi
     "not_signed_in",
     "session_missing",
     "init_suppress_attachments",
+    "init_suppress_save",
+    "init_suppress_unconfirmed",
     "save_before_reload",
     "session_busy",
     "request_failed",
@@ -374,6 +376,10 @@ export function copilotFailureMessage({ reason, operation, version }: CopilotSdk
       return "GitHub Copilot is not signed in. Sign in from Settings > Providers, then try again.";
     case "session_missing":
       return "GitHub Copilot no longer has this conversation.";
+    case "init_suppress_save":
+      return "GitHub Copilot could not save this session. The preference is unchanged. Send /init suppress again to retry.";
+    case "init_suppress_unconfirmed":
+      return "GitHub Copilot didn't confirm whether /init suggestions are off. It's safe to send /init suppress again. If that fails, check that Copilot can write to its settings folder.";
     case "init_suppress_attachments":
       return "Send /init suppress without attachments.";
     case "save_before_reload":

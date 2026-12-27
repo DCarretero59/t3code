@@ -64,7 +64,10 @@ export class FakeCopilotSession {
       data,
       ...extra,
     } as unknown as CopilotEvent;
-    if (extra.ephemeral !== true) this.history.push(event);
+    if (extra.ephemeral !== true) {
+      this.history.push(event);
+      if (type === "user.message") this.runtime.saved.add(this.sessionId);
+    }
     this.options.events?.onEvent?.(event);
     return event.id;
   }
@@ -179,9 +182,11 @@ export class FakeCopilotSession {
 /** Stands in for the CLI behind the SDK: sessions live here and outlast the handles to them. */
 export class FakeCopilotRuntime {
   eventCount = 0;
-  private readonly saved = new Set<string>();
+  readonly saved = new Set<string>();
   skills: Readonly<Record<string, string>> = {};
-  commands: Readonly<Record<string, (input: string) => CopilotCommandResult>> = {};
+  commands: Readonly<
+    Record<string, (input: string) => CopilotCommandResult | Promise<CopilotCommandResult>>
+  > = {};
   dead = false;
   trustsProject = false;
   openElsewhere = false;
@@ -263,7 +268,7 @@ export class FakeCopilotRuntime {
     },
     resumeSession: async (id, options) => {
       const known = this.sessions.findLast((session) => session.sessionId === id);
-      if (known === undefined || (!this.saved.has(id) && known.history.length === 0)) {
+      if (known === undefined || !this.saved.has(id)) {
         throw new CopilotSdkError({ operation: "resume", reason: "session_missing" });
       }
       return this.open(id, options, known.history);
@@ -277,6 +282,7 @@ export class FakeCopilotRuntime {
           ? source.history.length
           : source.history.findIndex((event) => event.id === toEventId);
       const forkId = `${id}-fork`;
+      this.saved.add(forkId);
       this.sessions.push(
         new FakeCopilotSession(forkId, source.options, this, source.history.slice(0, end)),
       );
