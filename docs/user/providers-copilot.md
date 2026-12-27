@@ -8,6 +8,14 @@ Run the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-
 2. Open **Settings → Providers**, select the environment, and enable **GitHub Copilot** (set **Command** if `copilot` is not on `PATH`).
 3. Click **Sign in**. If you already use the GitHub CLI (`gh`), Copilot can use that login and you can skip this step.
 
+## Set instructions for a Copilot instance
+
+Wait for running turns to finish before changing the prompt. Saving launch settings can interrupt work on that instance.
+
+In **Settings → Providers**, select a GitHub Copilot instance and enter a **System prompt** under **Launch settings**. For example, try “Before editing, confirm the acceptance criteria. After each change, run the relevant tests.” Clear the field to restore Copilot's default style.
+
+Copilot uses your instructions in new and resumed chats on that instance and drops its default response length and style rules. T3 Code's tool instructions, repository instructions, and company policies still apply. Thread titles, commit messages, and PR descriptions use separate prompts.
+
 ## Sign in and out
 
 - **Same computer**: GitHub's sign-in page opens in your browser. Approve Copilot and T3 Code updates.

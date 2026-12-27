@@ -277,6 +277,33 @@ describe("EnvironmentProviderSettings routing", () => {
     );
   });
 
+  it("saves a multiline Copilot prompt once on blur, keeping Enter in the draft", async () => {
+    await setup();
+    const instanceId = ProviderInstanceId.make("copilot_work");
+    const driver = ProviderDriverKind.make("githubCopilot");
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [instanceId]: { driver, displayName: "Work" } },
+    };
+    await using _screen = await render(panel({ openInstanceId: instanceId }));
+    await userEvent.click(page.getByRole("textbox", { name: "System prompt" }));
+    await userEvent.keyboard("Plan first.{Enter}Run tests.");
+    expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Tab}");
+    expect(state.mutateProviderInstance).toHaveBeenCalledExactlyOnceWith(
+      {
+        operation: "upsert",
+        instanceId,
+        instance: {
+          driver,
+          displayName: "Work",
+          config: { systemPromptOverride: "Plan first.\nRun tests." },
+        },
+      },
+      {},
+    );
+  });
+
   it("routes explicit ACP browser authentication consent to the selected environment", async () => {
     await setup();
     const instanceId = ProviderInstanceId.make("acpRegistry_antigravity");

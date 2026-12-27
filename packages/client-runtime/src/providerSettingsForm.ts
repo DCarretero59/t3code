@@ -98,6 +98,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Config folder", msg("Config folder")],
   ["Account folder", msg("Account folder")],
   ["Launch arguments", msg("Launch arguments")],
+  ["System prompt", msg("System prompt")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
   ["Sign-in method", msg("Sign-in method")],
@@ -114,6 +115,10 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["API token", msg("API token")],
   ["Token", msg({ context: "settings field, an access token" })`Token`],
   ["Program to run, as a name or a full path.", msg("Program to run, as a name or a full path.")],
+  [
+    "Set instructions for this instance and override Copilot's default style.",
+    msg("Set instructions for this instance and override Copilot's default style."),
+  ],
   [
     "Where Codex keeps its settings, sign-in and sessions. Sets CODEX_HOME.",
     msg("Where Codex keeps its settings, sign-in and sessions. Sets CODEX_HOME."),

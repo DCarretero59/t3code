@@ -18,8 +18,9 @@ import {
 import { T, useGT, useMessages } from "gt-react";
 import { ExternalLinkIcon, XIcon } from "lucide-react";
 
+import { useCommitOnBlur } from "../../hooks/useCommitOnBlur";
 import { Button, InlineButton } from "../ui/button";
-import { DraftInput } from "../ui/draft-input";
+import { Input } from "../ui/input";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ArgumentRows } from "./ArgumentRows";
 import { SaveMark, type SaveResult, useSaveFeedback } from "./SaveFeedback";
@@ -238,6 +239,14 @@ function ProviderSettingsTextInput({
   readonly descriptionId: string | undefined;
   readonly onCommit: (next: string) => void;
 }) {
+  const input = {
+    ...useCommitOnBlur(value, onCommit),
+    id: inputId,
+    "aria-describedby": descriptionId,
+    "aria-invalid": invalid || undefined,
+    placeholder: field.placeholder,
+    spellCheck: false,
+  };
   return (
     <div
       className={`flex flex-col gap-1 ${
@@ -246,20 +255,18 @@ function ProviderSettingsTextInput({
           : WIDE_SETTINGS_CONTROL_CLASSNAME
       }`}
     >
-      <DraftInput
-        dir="ltr"
-        id={inputId}
-        aria-describedby={descriptionId}
-        size="sm"
-        className="w-full max-w-full"
-        type={field.control === "password" ? "password" : undefined}
-        autoComplete={field.control === "password" ? "off" : undefined}
-        value={value}
-        placeholder={field.placeholder}
-        onCommit={onCommit}
-        aria-invalid={invalid || undefined}
-        spellCheck={false}
-      />
+      {field.control === "textarea" ? (
+        <Textarea {...input} />
+      ) : (
+        <Input
+          {...input}
+          dir="ltr"
+          size="sm"
+          className="w-full max-w-full"
+          type={field.control === "password" ? "password" : undefined}
+          autoComplete={field.control === "password" ? "off" : undefined}
+        />
+      )}
       {invalid ? (
         <p role="alert" className="text-2xs text-destructive">
           <T>Enter a valid value. It was not saved.</T>
@@ -308,7 +315,7 @@ function ProviderSettingsFieldRow({
     else change(nextProviderConfigWithFieldValue(value, field, text));
   };
   const failedText = save.status === "failed" ? attempt?.text : undefined;
-  const isText = field.control === "text" && !field.secret;
+  const isText = (field.control === "text" || field.control === "textarea") && !field.secret;
 
   const descriptionContent =
     field.description || field.descriptionLink ? (
@@ -350,19 +357,6 @@ function ProviderSettingsFieldRow({
         size="sm"
         className="w-full max-w-full @min-[32rem]/settings-row:w-56"
         onChange={change}
-      />
-    ) : field.control === "textarea" ? (
-      <Textarea
-        dir="ltr"
-        id={inputId}
-        aria-describedby={descriptionId}
-        className="w-full max-w-full @min-[32rem]/settings-row:w-[min(24rem,50cqw)]"
-        value={readProviderConfigString(value, field.key)}
-        onChange={(event) =>
-          change(nextProviderConfigWithFieldValue(value, field, event.target.value))
-        }
-        placeholder={field.placeholder}
-        spellCheck={false}
       />
     ) : field.acceptsSecretReference && environmentId !== undefined ? (
       <SecretSettingsControl
