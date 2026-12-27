@@ -262,6 +262,9 @@ export const make = (input: {
               ? turn.bareCommand
               : undefined;
           yield* calls.suspend("startTurn", {
+            createdBy: turn.message.createdBy,
+            creationSource: turn.message.creationSource,
+            scheduledTaskId: turn.message.scheduledTaskId,
             ...base,
             threadId: turn.threadId,
             runId: turn.runId,

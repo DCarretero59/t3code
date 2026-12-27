@@ -45,6 +45,9 @@ interface ResumeTurnCallView extends CallViewBase {
 }
 
 export interface StartTurnCallView extends CallViewBase {
+  readonly createdBy: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
+  readonly creationSource: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
+  readonly scheduledTaskId: ProviderAdapter.ProviderAdapterTurnMessage["scheduledTaskId"];
   readonly runId: RunId;
   readonly messageId: MessageId;
   readonly text: string;

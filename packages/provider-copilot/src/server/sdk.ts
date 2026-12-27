@@ -257,6 +257,16 @@ export const COPILOT_SESSION_COMMANDS = [
   { name: "context", description: "Show how Copilot is using the context window" },
   { name: "env", description: "List the instructions, tools, and extensions Copilot loaded" },
   { name: "list-dirs", description: "List the directories Copilot can access" },
+  {
+    name: "blame",
+    description: "Trace code changes through Git history and Copilot sessions",
+    input: { hint: "Description, pull request, or commit" },
+  },
+  {
+    name: "chronicle",
+    description: "Search Copilot sessions or summarize your work",
+    input: { hint: "Subcommand such as search or standup" },
+  },
 ] as const;
 
 export const COPILOT_BUILTIN_COMMANDS = [...COPILOT_PROMPT_COMMANDS, ...COPILOT_SESSION_COMMANDS];

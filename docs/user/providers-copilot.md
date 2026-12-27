@@ -75,6 +75,11 @@ If your company manages Copilot, its [managed settings](https://docs.github.com/
 - **Images**: Images Copilot generates appear in its reply.
 - **Text generation**: Copilot can write thread titles, commit messages, and PR descriptions. Each one counts against your Copilot plan.
 
+## Explore past work
+
+- Use `/blame` with a description, pull request, or commit to trace a change through Git history and linked Copilot sessions.
+- Send `/chronicle` to see the commands your CLI supports. Try `/chronicle search retry logic` to find past discussions or `/chronicle standup` to summarize recent work.
+
 ## Coming from the ACP Registry
 
 A Copilot agent you added from the ACP Registry keeps working, along with its threads. **Add provider** now offers this dedicated provider instead. The two don't share threads, so start new threads on **GitHub Copilot** to switch.
