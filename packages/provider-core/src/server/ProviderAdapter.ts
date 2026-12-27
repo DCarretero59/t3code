@@ -47,6 +47,7 @@ import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import type * as Deferred from "effect/Deferred";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
@@ -971,6 +972,12 @@ export interface ProviderAdapterSessionRuntime {
   readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
   /** Whether something outside T3 deleted or replaced the program this process runs. */
   readonly programReplaced?: Effect.Effect<boolean>;
+  readonly idleRelease?: {
+    /** Completed when the current or next model needs a fresh process. */
+    readonly requested: (next?: ModelSelection) => Deferred.Deferred<void>;
+    /** Only automatic release waits for these callbacks. Explicit session changes still work. */
+    readonly pinned: Effect.Effect<boolean>;
+  };
   /**
    * Called before Force stop closes the session. Set it when the process can outlive its session,
    * so that this one ends with it and serves no later session.

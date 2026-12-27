@@ -14,6 +14,7 @@ import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSe
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -30,6 +31,7 @@ import {
 import { copilotProviderModels } from "./models.ts";
 import {
   CopilotSdk,
+  copilotCall,
   copilotEnvironmentProvider,
   copilotInstanceEnvironment,
   isCopilotSdkError,
@@ -196,6 +198,40 @@ describe("copilotProviderModels", () => {
 
 describe("CopilotAdapter", () => {
   it.layer(COPILOT_TEST_LAYER)((it) => {
+    it.effect("an MCP sign-in holds idle release without blocking a change of access mode", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const copilot = new FakeCopilotRuntime();
+          const create = copilot.client.createSession;
+          vi.spyOn(copilot.client, "createSession").mockImplementation(async (options) => ({
+            ...(await create(options)),
+            signInToMcp: async () => "https://example.invalid/authorize",
+          }));
+          const { session, ensureThread } = yield* AdapterHarness.open(
+            yield* makeFakeCopilotAdapter(copilot),
+            {
+              cwd: CWD,
+              model: "auto",
+              runtimeMode: "full-access",
+            },
+          );
+          const thread = yield* ensureThread();
+          assert.isDefined(session.mcpSignIn);
+          assert.isDefined(session.idleRelease);
+          yield* session.mcpSignIn.start({
+            providerThread: thread.currentProviderThread(),
+            server: "example",
+          });
+          const original = copilot.session;
+          assert.isTrue(yield* session.idleRelease.pinned);
+          assert.isFalse(yield* session.hasPendingBackgroundWork ?? Effect.succeed(true));
+          yield* thread.turn("Continue", { runtimePolicy: { runtimeMode: "approval-required" } });
+          assert.isTrue(original.disconnected);
+          assert.isFalse(yield* session.idleRelease.pinned);
+        }),
+      ),
+    );
+
     it.effect("starts a session for a thread record that has none and keeps the record", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -751,7 +787,22 @@ describe("CopilotAdapter", () => {
               session.idle();
             },
           });
+          const firstList = Promise.withResolvers<void>();
+          const create = copilot.client.createSession;
+          vi.spyOn(copilot.client, "createSession").mockImplementation(async (options) => {
+            const session = await create(options);
+            return {
+              ...session,
+              tasks: async () => {
+                await firstList.promise;
+                return session.tasks();
+              },
+            };
+          });
           yield* thread.turn("Run the tests");
+          yield* TestClock.adjust("1 minute");
+          assert.isTrue(yield* harness.session.hasPendingBackgroundWork ?? Effect.succeed(false));
+          firstList.resolve();
           const command = () =>
             harness
               .events()
@@ -771,6 +822,17 @@ describe("CopilotAdapter", () => {
           );
 
           const { session } = copilot;
+          const start = harness.events().length;
+          session.tasks = [];
+          session.emit("session.background_tasks_changed");
+          yield* harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) =>
+              harness.events().indexOf(event) >= start &&
+              !event.providerThread.pendingBackgroundTasks?.length,
+          );
+          assert.isDefined(harness.session.idleRelease);
+          assert.isTrue(yield* harness.session.idleRelease.pinned);
           session.emit(
             "tool.shell_output",
             { toolCallId: "shell-1", text: "1 failed\n" },
@@ -967,6 +1029,8 @@ describe("CopilotAdapter", () => {
           session.emit("session.background_tasks_changed");
           yield* awaitAgent(() => harness.subagents().at(-1)?.result === "More");
           assert.equal(harness.subagents().at(-1)?.status, "completed");
+          assert.isDefined(harness.session.idleRelease);
+          assert.isTrue(yield* harness.session.idleRelease.pinned);
           assert.isFalse(yield* harness.session.hasPendingBackgroundWork ?? Effect.succeed(true));
         }),
       ),
@@ -1338,6 +1402,8 @@ describe("CopilotAdapter", () => {
           const refused = yield* forked.startTurn("five");
           yield* TestClock.adjust("6 seconds");
           assert.equal((yield* refused.awaitTerminal()).status, "failed");
+          assert.isDefined(harness.session.idleRelease);
+          assert.isTrue(yield* Deferred.isDone(harness.session.idleRelease.requested()));
           yield* forked.rollback();
           assert.deepEqual(prompts(copilot.session), ["one", "two"]);
         }),
@@ -1568,13 +1634,111 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect.each([
+      { errorType: "query", statusCode: 503, message: "Service unavailable" },
+      { errorType: "authentication", errorCode: "no_account", message: "Not signed in" },
+      { errorType: "query", providerErrorCode: "model_not_found", message: "Missing" },
+      { errorType: "query", message: "The selected provider/model pair is no longer available." },
+      {
+        errorType: "query",
+        message: "Auto-mode unavailable and no fallback model could be resolved.",
+      },
+      { errorType: "query", message: "No model available. Check policy enablement." },
+    ])("asks to release the failed process without replaying $message", (failure) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              session.emit("session.error", failure);
+              session.idle();
+            },
+          });
+          const { terminal } = yield* thread.turn("Try once");
+          assert.equal(terminal.status, "failed");
+          assert.equal(
+            terminal.failure?.code,
+            failure.errorType === "authentication" ? "not_signed_in" : "query",
+          );
+          assert.isDefined(harness.session.idleRelease);
+          assert.isTrue(yield* Deferred.isDone(harness.session.idleRelease.requested()));
+          assert.deepEqual(
+            copilot.session.calls.filter((call) => call.startsWith("send")),
+            ["send:immediate"],
+          );
+        }),
+      ),
+    );
+
+    it.effect("a rejected send releases only the affected process", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, thread } = yield* open({
+            onSend: () => {
+              throw Object.assign(new Error("No credential"), {
+                data: { errorCode: "no_account", statusCode: null },
+              });
+            },
+          });
+          const other = yield* open({});
+          yield* Effect.flip(thread.startTurn("Hello"));
+          assert.isDefined(harness.session.idleRelease);
+          assert.isTrue(yield* Deferred.isDone(harness.session.idleRelease.requested()));
+          assert.isDefined(other.harness.session.idleRelease);
+          assert.isFalse(yield* Deferred.isDone(other.harness.session.idleRelease.requested()));
+        }),
+      ),
+    );
+
+    const missingAuth = "Session was not created with authentication info or custom provider";
+    it.effect.each([
+      { model: "auto", message: missingAuth, signIn: true },
+      { model: "custom/example", message: missingAuth, signIn: false },
+      { model: "unknown", message: "Unknown model", signIn: false },
+    ])(
+      "releases a rejected $model switch on resume and offers sign-in only for Auto",
+      ({ model, message, signIn }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const copilot = new FakeCopilotRuntime();
+            const adapter = yield* makeFakeCopilotAdapter(copilot);
+            const original = yield* AdapterHarness.open(adapter, { cwd: CWD, model });
+            const thread = yield* original.ensureThread();
+            yield* thread.turn("Hello");
+            const resume = copilot.client.resumeSession;
+            vi.spyOn(copilot.client, "resumeSession").mockImplementation(async (id, options) => ({
+              ...(await resume(id, options)),
+              switchModel: async () => {
+                throw new Error(message);
+              },
+            }));
+            const harness = yield* AdapterHarness.open(adapter, { cwd: CWD, model });
+            const resumed = yield* harness.ensureThread({
+              existingProviderThread: thread.currentProviderThread(),
+            });
+            const cause = yield* Effect.flip(resumed.startTurn("Continue", { runOrdinal: 2 }));
+            assert.equal(
+              makeProviderFailure({ cause }).message.includes("Sign in from Settings"),
+              signIn,
+            );
+            assert.isDefined(harness.session.idleRelease);
+            assert.isTrue(yield* Deferred.isDone(harness.session.idleRelease.requested()));
+            assert.notInclude(copilot.session.calls, "send:immediate");
+          }),
+        ),
+    );
+
     it.effect("keeps a turn whose error Copilot recovered from", () =>
       Effect.scoped(
         Effect.gen(function* () {
           const { harness, thread } = yield* open({
             onSend: (session, message) => {
               session.readPrompt(message);
-              session.emit("session.error", { errorType: "query", message: "Overloaded" });
+              session.emit("session.error", {
+                errorType: "query",
+                statusCode: 503,
+                message: "Overloaded",
+              });
               session.say("Recovered");
               session.idle();
             },
@@ -1582,6 +1746,8 @@ describe("CopilotAdapter", () => {
           const { turn, terminal } = yield* thread.turn("Try");
           assert.equal(terminal.status, "completed");
           assert.equal(harness.assistantText(turn), "Recovered");
+          assert.isDefined(harness.session.idleRelease);
+          assert.isFalse(yield* Deferred.isDone(harness.session.idleRelease.requested()));
         }),
       ),
     );
@@ -1719,6 +1885,33 @@ describe("CopilotAdapter", () => {
           assert.isEmpty(copilot.session.history);
         }),
       ),
+    );
+
+    it.effect.each(["save", "invoke"])(
+      "retires after a 503 during /init suppress %s without replay",
+      (stage) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, harness, thread } = yield* open({});
+            const unavailable = new Error("HTTP 503");
+            const save = vi.spyOn(copilot.client, "saveSession");
+            if (stage === "save") save.mockRejectedValueOnce(unavailable);
+            const init = vi.fn(() => {
+              throw unavailable;
+            });
+            copilot.commands = { init };
+            const cause = yield* Effect.flip(thread.startTurn("/init suppress"));
+            assert.include(
+              makeProviderFailure({ cause }).message,
+              stage === "save" ? "preference is unchanged" : "didn't confirm",
+            );
+            assert.equal(save.mock.calls.length, 1);
+            assert.equal(init.mock.calls.length, stage === "save" ? 0 : 1);
+            assert.notInclude(copilot.session.calls, "send:immediate");
+            assert.isDefined(harness.session.idleRelease);
+            assert.isTrue(yield* Deferred.isDone(harness.session.idleRelease.requested()));
+          }),
+        ),
     );
 
     it.effect("times out each /init suppress stage without retrying or sending a prompt", () =>
@@ -2093,10 +2286,9 @@ describe("CopilotAdapter", () => {
             usage: () => ({ kind: "text", text: "\x1b[1mSession Usage\x1b[0m\nRequests: 0" }),
             env: () => ({ kind: "text", text: "**Skills**\n\nNo skills loaded.", markdown: true }),
             context: () => ({ kind: "completed", message: "No context yet." }),
-            research: () => {
-              throw new Error(
-                "Request session.commands.invoke failed with message: Usage: /research <topic>",
-              );
+            research: (input) => {
+              const detail = input ? "HTTP 503" : "Usage: /research <topic>";
+              throw new Error(`Request session.commands.invoke failed with message: ${detail}`);
             },
           };
           const usage = yield* thread.turn(" /USAGE ");
@@ -2123,6 +2315,12 @@ describe("CopilotAdapter", () => {
           const invalid = yield* thread.turn("/research");
           assert.equal(invalid.terminal.status, "failed");
           assert.equal(invalid.terminal.failure?.message, "Usage: /research <topic>");
+          assert.isDefined(harness.session.idleRelease);
+          const release = harness.session.idleRelease.requested();
+          assert.isFalse(yield* Deferred.isDone(release));
+          const unavailable = yield* thread.turn("/research topic");
+          assert.equal(unavailable.terminal.failure?.message, "HTTP 503");
+          assert.isTrue(yield* Deferred.isDone(release));
           assert.isEmpty(copilot.session.history);
           yield* harness.assertCanonicalInvariants();
         }),
@@ -2367,10 +2565,17 @@ describe("CopilotAdapter", () => {
           const providers = new Set<string>();
           const models = new Set<string>();
           let current = "auto";
+          const unknown = new Error("Unknown model");
           // The runtime's own rules: it knows no saved model by itself and takes a provider once.
           const session = {
             sessionId: "saved-session",
+            disconnect: vi.fn(async () => undefined),
             rpc: {
+              options: {
+                update: async () => {
+                  throw unknown;
+                },
+              },
               provider: {
                 add: async (added: {
                   readonly providers: ReadonlyArray<{ readonly name: string }>;
@@ -2412,6 +2617,7 @@ describe("CopilotAdapter", () => {
             vi
               .spyOn(client, "rpc", "get")
               .mockReturnValue({ providers: { config: { read: async () => saved } } } as never),
+            vi.spyOn(client, "resumeSession").mockResolvedValue(session as never),
             vi.spyOn(client, "createSession").mockImplementation(async ({ model }) => {
               if (model?.includes("/")) throw new Error(`Model "${model}" is not available`);
               return session as never;
@@ -2432,8 +2638,33 @@ describe("CopilotAdapter", () => {
             copilot.createSession({ sessionId: "saved-session", model: "gateway/team/large" }),
           );
           assert.equal(current, "gateway/team/large");
+          vi.spyOn(session.rpc.provider, "add").mockRejectedValueOnce(unknown);
+          const add = yield* Effect.flip(
+            copilotCall("model.switch", () => opened.switchModel("gateway/small", {})),
+          );
+          assert.equal(add.operation, "provider.add");
+          assert.strictEqual(add.cause, unknown);
+          const options = yield* Effect.flip(
+            copilotCall("model.switch", () =>
+              opened.switchModel("auto", { autoTier: "hydrafusion" }),
+            ),
+          );
+          assert.equal(options.operation, "options.update");
+          assert.strictEqual(options.cause, unknown);
           yield* Effect.promise(() => opened.switchModel("gateway/small", {}));
           assert.equal(current, "gateway/small");
+
+          providers.clear();
+          models.clear();
+          vi.spyOn(session.rpc.model, "switchTo").mockRejectedValueOnce(unknown);
+          const resume = yield* Effect.flip(
+            copilotCall("session.resume", () =>
+              copilot.resumeSession("saved-session", { model: "gateway/small" }),
+            ),
+          );
+          assert.equal(resume.operation, "model.switch");
+          assert.strictEqual(resume.cause, unknown);
+          assert.equal(session.disconnect.mock.calls.length, 1);
         }),
       ),
     );
