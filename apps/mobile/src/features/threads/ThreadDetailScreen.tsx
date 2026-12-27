@@ -2,7 +2,10 @@ import { leadingBoundary } from "@t3tools/client-runtime/composer-editor/inline-
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  canStartFreshSession,
+  FORK_UNAVAILABLE,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { watchShownPage } from "./threadForkNavigation";
 import { useForkFromRun } from "./useForkFromRun";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -1218,10 +1221,11 @@ function ThreadDetailBody(
     if (!target) Dialog.alert(messages(FORK_UNAVAILABLE));
     else if (consumeCommand()) fork(target);
   };
-  const freshSessionAvailable =
-    canRunThreadCommand &&
-    props.selectedThread.latestRun != null &&
-    props.serverConfig?.environment.capabilities.freshContext === true;
+  const freshSessionSupported = canStartFreshSession(
+    props.selectedThread,
+    props.serverConfig?.environment.capabilities.freshContext,
+  );
+  const freshSessionAvailable = canRunThreadCommand && freshSessionSupported;
   const rowsHaveCompactableMessage = useQuietVisibleTurnItemsValue(
     rowsRef,
     selectHasCompactableMessage,
@@ -2359,6 +2363,11 @@ function ThreadDetailBody(
                         serverConfig={props.serverConfig}
                         queueCount={props.selectedThreadQueueCount}
                         activeThreadBusy={props.activeThreadBusy}
+                        freshSessionBlocked={
+                          freshSessionSupported &&
+                          (props.activePendingApproval !== null ||
+                            props.activePendingUserInput !== null)
+                        }
                         redirectsApproval={
                           props.activePendingApprovals.length > 0 &&
                           props.activePendingUserInput === null

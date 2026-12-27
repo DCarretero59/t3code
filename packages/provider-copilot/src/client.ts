@@ -6,6 +6,7 @@ import { CopilotSettings } from "./settings.ts";
 export const copilotClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("githubCopilot"),
   label: "GitHub Copilot",
+  isFreshSessionCommand: (text) => /^[ \t]*\/restart[ \t]+fresh[ \t]*$/i.test(text),
   acpRegistryAgentIds: ["github-copilot-cli"],
   settingsSchema: CopilotSettings,
   signInKey: {

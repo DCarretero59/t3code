@@ -202,6 +202,7 @@ export interface ThreadComposerProps {
   readonly activeThreadBusy: boolean;
   /** Sending declines a pending approval and redirects the agent, so `/side` is plain text. */
   readonly redirectsApproval: boolean;
+  readonly freshSessionBlocked: boolean;
   readonly canStopThread: boolean;
   readonly environmentId: EnvironmentId;
   readonly projectCwd: string | null;
@@ -423,6 +424,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     );
   const handlesFork = queuedEdit === null && !props.redirectsApproval;
   const draftRunsLocally = composerRunsDraftLocally({
+    driver: selectedProviderStatus?.driver,
     text: draftMessage,
     holdsOnlyText: draftAttachments.length === 0,
     // A redirect's text answers its approval, so `/side` there is that text.
@@ -430,7 +432,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     usageLimits: usageLimitsOffered,
     codexFeedback: selectedProviderStatus?.driver === "codex",
     fork: handlesFork && draftContext === undefined,
-    freshSession: props.onFreshSession !== undefined && draftContext === undefined,
+    freshSession:
+      queuedEdit === null &&
+      draftContext === undefined &&
+      (props.onFreshSession !== undefined || props.freshSessionBlocked),
+    requestPending: props.freshSessionBlocked,
   });
   const sendPresentation = resolveComposerSendPresentation(
     {

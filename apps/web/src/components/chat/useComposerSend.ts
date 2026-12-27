@@ -2,11 +2,7 @@ import * as Equal from "effect/Equal";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import {
-  isClearComposerCommand,
-  isForkComposerCommand,
-  parseSideChatCommand,
-} from "@t3tools/shared/composerTrigger";
+import { isForkComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
 import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
 import {
@@ -112,7 +108,11 @@ import {
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { startComposerTurn, threadEnvironment } from "../../state/threads";
+import {
+  environmentThreadDetails,
+  startComposerTurn,
+  threadEnvironment,
+} from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
 import { useClientSettingsHydrated } from "../../hooks/useSettings";
@@ -129,9 +129,11 @@ import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
 import {
   FORK_UNAVAILABLE,
+  resolveFreshSessionCommand,
   type ComposerDispatchMode,
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import {
   getUploadedAttachments,
   refreshExpiredAttachmentUploads,
@@ -1035,14 +1037,46 @@ export function useComposerSend(input: ComposerSendInput) {
       composerThreadContexts.length === 0 &&
       composerEnvironmentContexts.length === 0 &&
       replyTo === null;
-    if (freshSessionAvailable && composerHoldsOnlyText && isClearComposerCommand(trimmed)) {
+    const requestPending = pendingApprovals.length > 0 || activePendingUserInput !== null;
+    const freshCommand = resolveFreshSessionCommand(
+      {
+        text: promptAtSend,
+        commandText: trimmed,
+        driver: ctxSelectedProvider,
+        holdsOnlyText: composerHoldsOnlyText,
+        freshSession: freshSessionAvailable,
+        requestPending,
+      },
+      () =>
+        isServerThread
+          ? appAtomRegistry.get(
+              environmentThreadDetails.pendingRequestsAtom(
+                scopeThreadRef(environmentId, activeThread.id),
+              ),
+            )
+          : null,
+    );
+    if (freshCommand === "blocked") {
+      toastManager.add(
+        stackedThreadToast({
+          type: "info",
+          title: m(THREAD_STATUS_TEXT.input),
+          description: m(
+            msg("Sending is unavailable right now. Finish the current action, then send."),
+          ),
+        }),
+      );
+      return;
+    }
+    if (freshCommand === "arm") {
       armFreshSession(routeThreadKey);
       clearComposerDraftContent(composerDraftTarget);
       writeToEditor("");
       return;
     }
     // Read once: an arm made while this send is in flight belongs to the next message.
-    const freshArm = freshSessionAvailable ? readFreshSessionArm(routeThreadKey) : undefined;
+    const freshArm =
+      freshSessionAvailable && !requestPending ? readFreshSessionArm(routeThreadKey) : undefined;
     if (!hasSendableContent) {
       if (expiredTerminalContextCount > 0) {
         const toastCopy = buildExpiredTerminalContextToastCopy(

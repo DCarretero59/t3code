@@ -19,7 +19,9 @@ import {
   type ActiveTurnComposerAction,
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
+  resolveFreshSessionCommand,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import type {
   ThreadPendingApproval,
   ThreadPendingUserInput,
@@ -61,7 +63,6 @@ import {
 } from "@t3tools/shared/composerInlineTokens";
 import {
   type ComposerTrigger,
-  isClearComposerCommand,
   isForkComposerCommand,
   isTriggerAtPromptStart,
   parseSideChatCommand,
@@ -1192,13 +1193,15 @@ export const Composer = memo(function Composer(props: {
   const redirectsApproval = (props.run?.approvals.length ?? 0) > 0;
   // Local commands never queue or steer.
   const draftRunsLocally = composerRunsDraftLocally({
+    driver: local.provider?.driver,
     text: draft,
     holdsOnlyText: attachments.length === 0,
     sideChat: props.run !== undefined && props.onSend === undefined && !redirectsApproval,
     usageLimits: local.offersUsageLimits,
     codexFeedback: local.codexFeedback && !redirectsApproval,
     fork: local.handlesFork,
-    freshSession: local.offersFreshSession && !redirectsApproval,
+    freshSession: props.onSend === undefined && local.offersFreshSession,
+    requestPending: redirectsApproval,
   });
   const presentation = resolveComposerSendPresentation(
     {
@@ -1296,13 +1299,21 @@ export const Composer = memo(function Composer(props: {
         return;
       }
     }
-    if (
-      threadCommand &&
-      local.offersFreshSession &&
-      sending.length === 0 &&
-      records.length === 0 &&
-      isClearComposerCommand(text)
-    ) {
+    const freshCommand = resolveFreshSessionCommand(
+      {
+        text: typed,
+        driver: local.provider?.driver,
+        holdsOnlyText: sending.length === 0 && records.length === 0,
+        freshSession: props.onSend === undefined && local.offersFreshSession,
+        requestPending: redirectsApproval,
+      },
+      () => appAtomRegistry.get(environmentThreadDetails.pendingRequestsAtom(props.threadRef)),
+    );
+    if (freshCommand === "blocked") {
+      void showAlert(m(THREAD_STATUS_TEXT.input), "");
+      return;
+    }
+    if (freshCommand === "arm") {
       setFreshSessionPending(composerKey, true);
       clearDraft();
       return;

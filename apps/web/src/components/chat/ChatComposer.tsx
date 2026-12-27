@@ -561,6 +561,7 @@ export interface ChatComposerProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   onForkLatest?: ForkLatest | undefined;
+  freshSessionAvailable?: boolean;
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   onFreshSession?: (() => void) | undefined;
   environmentUnavailable: {
@@ -3564,6 +3565,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerEnvironmentContexts.length === 0;
   const codexFeedbackOffered = selectedProvider === "codex" && multipleModelSelections === null;
   const commandRunsLocally = composerRunsDraftLocally({
+    driver: selectedProvider,
     text: prompt,
     commandText: composerSendState.trimmedPrompt,
     holdsOnlyText: holdsNoAttachedContext && replyTo === null,
@@ -3576,7 +3578,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       pendingApprovals.length === 0 &&
       incomingPendingUserInputs.length === 0 &&
       !composerDraftHasNonPromptContent(composerDraft),
-    freshSession: props.onFreshSession !== undefined,
+    freshSession: props.freshSessionAvailable === true && !isEditingQueuedMessage,
+    requestPending: pendingApprovals.length > 0 || incomingPendingUserInputs.length > 0,
   });
   // `/feedback` runs with a pending reply too, which then stays in the bar.
   const feedbackRunsLocally =

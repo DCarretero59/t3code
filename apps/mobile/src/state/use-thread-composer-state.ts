@@ -111,13 +111,16 @@ import {
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
-import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  canStartFreshSession,
   compactionBlocksSteering,
+  resolveFreshSessionCommand,
   resolveComposerDispatchMode,
   type ActiveTurnComposerAction,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import * as Atom from "effect/reactivity/Atom";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -866,15 +869,32 @@ export function useThreadComposerState(input: {
       }
       return null;
     }
-    // A redirect's text answers its approval, so /clear there is that text, not the command.
-    if (
-      beforeDispatch === undefined &&
-      selectedEnvironmentRuntime?.serverConfig?.environment.capabilities.freshContext === true &&
-      thread.latestRun != null &&
-      attachments.length === 0 &&
-      draft.context === undefined &&
-      isClearComposerCommand(text)
-    ) {
+    const provider = serverConfig?.providers.find(
+      (entry) => entry.instanceId === modelSelection.instanceId,
+    );
+    const freshCommand = resolveFreshSessionCommand(
+      {
+        text: draft.text,
+        driver: provider?.driver,
+        holdsOnlyText: attachments.length === 0 && draft.context === undefined,
+        freshSession: canStartFreshSession(
+          thread,
+          serverConfig?.environment.capabilities.freshContext,
+        ),
+        requestPending: beforeDispatch !== undefined,
+      },
+      () =>
+        selectedThreadDetailRef === null
+          ? null
+          : appAtomRegistry.get(
+              environmentThreadDetails.pendingRequestsAtom(selectedThreadDetailRef),
+            ),
+    );
+    if (freshCommand === "blocked") {
+      Dialog.alert(resolve(THREAD_STATUS_TEXT.input));
+      return null;
+    }
+    if (freshCommand === "arm") {
       setFreshSessionPending(threadKey, true);
       clearComposerDraftContent(threadKey);
       return null;
@@ -884,9 +904,6 @@ export function useThreadComposerState(input: {
       alertModelUnavailable();
       return null;
     }
-    const provider = serverConfig?.providers.find(
-      (entry) => entry.instanceId === modelSelection.instanceId,
-    );
     const feedbackCommand =
       attachments.length === 0 && provider?.driver === "codex"
         ? parseCodexFeedbackCommand(text)

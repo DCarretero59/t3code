@@ -248,11 +248,6 @@ export function isSlashCommand(message: {
   return message.attachments.length === 0 && /^\/[\w:-]+(?:\s|$)/u.test(message.text.trim());
 }
 
-/** `/clear` as the whole message arms a fresh session instead of sending. */
-export function isClearComposerCommand(text: string): boolean {
-  return /^\/clear\s*$/i.test(text.trim());
-}
-
 export function isForkComposerCommand(text: string): boolean {
   return text.trim().toLowerCase() === "/fork";
 }
