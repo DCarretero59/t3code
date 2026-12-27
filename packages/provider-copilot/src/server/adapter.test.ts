@@ -1,6 +1,11 @@
 import { CopilotClient } from "@microsoft/copilot-sdk";
 import { assert, describe, it, vi } from "@effect/vitest";
-import { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  RunAttemptId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -2205,6 +2210,124 @@ describe("CopilotAdapter", () => {
           assert.notInclude(copilot.session.calls, "send:immediate");
           const search = yield* thread.turn("/chronicle search retry logic");
           assert.equal(harness.assistantText(search.turn), "Reply to Find retry logic");
+        }),
+      ),
+    );
+
+    it.effect("uses Copilot plan mode for one request and leaves the thread's choice alone", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sent: Array<CopilotMessageOptions> = [];
+          const { copilot, thread, harness } = yield* open({
+            onSend: (session, message) => {
+              sent.push(message);
+              if (message.prompt === "[[PLAN]] Add tests") session.readPrompt(message);
+              else if (message.prompt === "Include mobile") {
+                session.emit("user.message", {
+                  content: message.prompt,
+                  clientTurnId: message.clientTurnId,
+                  delivery: "steering",
+                });
+              } else if (message.prompt === "Design") {
+                session.emit("user.message", {
+                  content: message.prompt,
+                  agentMode: "plan",
+                  clientTurnId: message.clientTurnId,
+                });
+                session.emit("assistant.turn_start", { turnId: "0" });
+              } else session.reply(message, "ok");
+            },
+          });
+          copilot.commands = {
+            plan: (input) =>
+              input
+                ? {
+                    kind: "agent-prompt",
+                    mode: "plan",
+                    prompt: "[[PLAN]] Add tests",
+                    displayPrompt: input,
+                  }
+                : { kind: "completed", mode: "plan" },
+          };
+          const help = yield* thread.turn("/plan");
+          assert.include(harness.assistantText(help.turn), "/plan <task>");
+          assert.isEmpty(sent);
+          const turn = yield* thread.startTurn("/plan Add tests");
+          const identify = harness.session.commandForContinuation;
+          assert.isDefined(identify);
+          const continuedCommand = identify(turn.input.message);
+          assert.isDefined(continuedCommand);
+          assert.equal(continuedCommand, "plan");
+          assert.isUndefined(identify({ ...turn.input.message, text: "/tmp contains the logs" }));
+          assert.equal(identify({ ...turn.input.message, text: "/init" }), "init");
+          assert.equal(identify({ ...turn.input.message, text: "/review" }), "review");
+          assert.equal(
+            identify({ ...turn.input.message, text: "/chronicle search retry" }),
+            "chronicle",
+          );
+          assert.isUndefined(
+            identify({
+              ...turn.input.message,
+              text: "/init",
+              createdBy: "agent",
+              creationSource: "mcp",
+            }),
+          );
+          assert.isUndefined(
+            identify({ ...turn.input.message, createdBy: "agent", creationSource: "mcp" }),
+          );
+          yield* turn.steer("Include mobile");
+          yield* turn.interrupt();
+          assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+          copilot.session.history.length = 0;
+          const resume = harness.session.resumeTurn;
+          assert.isDefined(resume);
+          yield* resume({
+            ...turn.input,
+            providerThread: thread.currentProviderThread(),
+            runOrdinal: 3,
+            providerTurnOrdinal: 3,
+            continuedCommand,
+            attemptId: RunAttemptId.make("resume"),
+            messageId: turn.messageId,
+          });
+          yield* harness.awaitTerminal({ runOrdinal: 3, providerThread: turn.providerThread });
+          yield* harness.session.startTurn({
+            ...turn.input,
+            providerThread: thread.currentProviderThread(),
+            runOrdinal: 4,
+            providerTurnOrdinal: 4,
+            attemptId: RunAttemptId.make("prompted-resume"),
+            continuedCommand,
+            message: { ...turn.input.message, text: "Pending note: Check desktop. Continue." },
+          });
+          yield* harness.awaitTerminal({ runOrdinal: 4, providerThread: turn.providerThread });
+
+          assert.equal(sent[0]?.prompt, "[[PLAN]] Add tests");
+          assert.deepEqual(
+            sent.map((message) => message.agentMode),
+            ["plan", "plan", "plan", "plan"],
+          );
+          yield* thread.turn("Implement", { runOrdinal: 5 });
+          assert.isUndefined(sent.at(-1)?.agentMode);
+          assert.notInclude(copilot.session.calls, "setAgentMode:plan");
+          const design = yield* thread.startTurn("Design", {
+            runtimePolicy: { interactionMode: "plan" },
+          });
+          assert.include(copilot.session.calls, "setAgentMode:plan");
+          yield* design.interrupt();
+          yield* design.awaitTerminal();
+          yield* resume({
+            ...design.input,
+            runtimePolicy: turn.input.runtimePolicy,
+            providerThread: thread.currentProviderThread(),
+            runOrdinal: 7,
+            providerTurnOrdinal: 7,
+            attemptId: RunAttemptId.make("resume-default"),
+            messageId: design.messageId,
+          });
+          yield* harness.awaitTerminal({ runOrdinal: 7, providerThread: design.providerThread });
+          assert.isUndefined(sent.at(-1)?.agentMode);
         }),
       ),
     );

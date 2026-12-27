@@ -87,11 +87,11 @@ describe("Spec: Provider turn startup", () => {
     const thread = Thread.ref("retry-command");
     return story(
       Story.when(Thread.create(thread)),
-      Story.when(Thread.send(thread, "/blame retry", source)),
-      Story.turnStarts(thread, /\/blame retry/),
+      Story.when(Thread.send(thread, "/plan Summarize", source)),
+      Story.turnStarts(thread, /\/plan Summarize/),
       Story.emit(Provider.turnInterrupted(thread, { promptDropped: true })),
       Story.when(Thread.continue(thread)),
-      Story.call(Provider.startTurn, { threadId: thread, text: /\/blame retry/, ...source }),
+      Story.call(Provider.startTurn, { threadId: thread, text: /\/plan Summarize/, ...source }),
       Story.succeed(Provider.startTurn),
       Story.emit(Provider.turnRunning(thread)),
     );
@@ -101,7 +101,7 @@ describe("Spec: Provider turn startup", () => {
     "delivers attached commands separately during startup (command first = %s)",
     (first) => {
       const thread = Thread.ref("attached-command");
-      const command = first ? "/chronicle typo" : "/blame retry";
+      const command = first ? "/chronicle typo" : "/plan Add tests";
       const request = "Review the change";
       const attachment = {
         attachments: [
@@ -121,23 +121,166 @@ describe("Spec: Provider turn startup", () => {
         Story.fail(Provider.steerTurn, Provider.steerDeclined()),
         Story.emit(Provider.turnCompleted(thread)),
         Story.turnStarts(thread, steer),
+        Story.emit(Provider.turnInterrupted(thread)),
+        Story.when(Thread.continue(thread)),
+        Story.call(Provider.resumeTurn, {
+          threadId: thread,
+          continuedCommand: first ? undefined : command,
+        }),
+        Story.succeed(Provider.resumeTurn),
+        Story.emit(Provider.turnRunning(thread)),
       );
     },
   );
 
+  it.effect.each(["starting", "running"] as const)(
+    "a steer accepted while %s does not become the resumed command",
+    (phase) => {
+      const thread = Thread.ref("steer-only");
+      const steer = Thread.steer(thread, "/plan Add tests", {
+        attachments: [
+          { type: "file", id: "doc", name: "doc.txt", mimeType: "text/plain", sizeBytes: 1 },
+        ],
+      });
+      return story(
+        Story.when(Thread.create(thread)),
+        Story.when(
+          Thread.send(thread, "Original request"),
+          ...(phase === "starting" ? [steer] : []),
+        ),
+        Story.turnStarts(thread, "Original request"),
+        ...(phase === "running" ? [Story.when(steer)] : []),
+        Story.call(Provider.steerTurn, { threadId: thread, text: "/plan Add tests" }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(thread, { status: "completed" })),
+        Story.when(Thread.restart(thread, "Edit the files")),
+        Story.turnInterrupts(thread),
+        Story.call(Provider.startTurn, {
+          threadId: thread,
+          text: "Edit the files",
+          continuedCommand: undefined,
+        }),
+        Story.succeed(Provider.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+        Story.emit(Provider.turnInterrupted(thread)),
+        Story.when(Thread.continue(thread)),
+        Story.call(Provider.resumeTurn, { threadId: thread, continuedCommand: undefined }),
+        Story.succeed(Provider.resumeTurn),
+        Story.emit(Provider.turnRunning(thread)),
+      );
+    },
+  );
+
+  it.effect.each([
+    { original: "/review", replacement: "/plan Add tests", restart: false },
+    { original: "/review", replacement: "/plan Add tests", restart: true },
+    { original: "/plan Add tests", replacement: "Implement the tests", restart: false },
+  ])(
+    "Resume respects the new provider's opening command after a switch %o",
+    ({ original, replacement, restart }) => {
+      const continuedCommand = replacement.startsWith("/") ? replacement : undefined;
+      const thread = Thread.ref("switched-command");
+      const switched = Story.make({
+        name: "switched-command",
+        defaultModel: { instanceId: ProviderInstanceId.make("first"), model: "one" },
+        providers: {
+          first: { driver: "codex", supportsResumeTurn: true },
+          second: { driver: "codex", supportsResumeTurn: true },
+        },
+      });
+      const { first, second } = switched.providers;
+      // Until a prompt delivers the deferred handoff, Resume needs to send it with a new start.
+      const resume = restart || !continuedCommand ? second.resumeTurn : second.startTurn;
+      return switched(
+        Story.runningTurn(thread, original),
+        Story.when(
+          Thread.steer(thread, replacement, {
+            modelSelection: { instanceId: ProviderInstanceId.make("second"), model: "two" },
+            attachments: [
+              { type: "file", id: "doc", name: "doc.txt", mimeType: "text/plain", sizeBytes: 1 },
+            ],
+          }),
+        ),
+        Story.turnInterrupts(thread, { provider: first }),
+        Story.call(first.unloadThread, { threadId: thread }),
+        Story.succeed(first.unloadThread),
+        Story.call(second.startTurn, {
+          threadId: thread,
+          text: continuedCommand ?? /Implement the tests$/,
+          continuedCommand,
+        }),
+        Story.succeed(second.startTurn),
+        Story.emit(Provider.turnRunning(thread)),
+        ...(restart
+          ? [
+              Story.when(Thread.restart(thread, "Include unit tests")),
+              Story.turnInterrupts(thread, { provider: second }),
+              Story.call(second.startTurn, {
+                threadId: thread,
+                text: /Include unit tests$/,
+                continuedCommand,
+              }),
+              Story.succeed(second.startTurn),
+              Story.emit(Provider.turnRunning(thread)),
+            ]
+          : []),
+        Story.emit(Provider.turnInterrupted(thread)),
+        Story.when(Thread.continue(thread)),
+        Story.call(resume, { threadId: thread, continuedCommand }),
+        Story.succeed(resume),
+        Story.emit(Provider.turnRunning(thread)),
+      );
+    },
+  );
+
+  it.effect("an agent restart beginning with a path keeps the user's command", () => {
+    const thread = Thread.ref("restart-path");
+    return story(
+      Story.runningTurn(thread, "/plan Add tests"),
+      Story.when(
+        Thread.restart(thread, "/tmp contains the logs", {
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+      ),
+      Story.turnInterrupts(thread),
+      Story.call(Provider.startTurn, {
+        threadId: thread,
+        text: /\/tmp contains the logs/,
+        continuedCommand: "/plan Add tests",
+      }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+      Story.emit(Provider.turnInterrupted(thread)),
+      Story.when(Thread.continue(thread)),
+      Story.call(Provider.resumeTurn, { threadId: thread, continuedCommand: "/plan Add tests" }),
+      Story.succeed(Provider.resumeTurn),
+      Story.emit(Provider.turnRunning(thread)),
+    );
+  });
+
   it.effect("uses the new steering instruction when a manual continuation is restarted", () => {
     const thread = Thread.ref("steered-continuation");
     return story(
-      Story.runningTurn(thread, "Original request"),
+      Story.runningTurn(thread, "/plan Original request"),
       Story.emit(Provider.turnInterrupted(thread)),
       Story.when(Thread.continue(thread)),
-      Story.call(Provider.resumeTurn, { threadId: thread }),
+      Story.call(Provider.resumeTurn, {
+        threadId: thread,
+        continuedCommand: "/plan Original request",
+      }),
       Story.succeed(Provider.resumeTurn),
       Story.emit(Provider.turnRunning(thread)),
 
       Story.when(Thread.restart(thread, "New steering instruction")),
       Story.turnInterrupts(thread),
-      Story.turnStarts(thread, "New steering instruction"),
+      Story.call(Provider.startTurn, {
+        threadId: thread,
+        text: "New steering instruction",
+        continuedCommand: "/plan Original request",
+      }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
       Story.projection(thread, ({ attempts }) => {
         assert.equal(attempts.at(-1)?.reason, "steering_restart");
       }),

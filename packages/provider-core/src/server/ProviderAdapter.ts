@@ -689,6 +689,8 @@ export interface ProviderAdapterTurnInput {
   readonly nativeThreadHasTurns?: boolean;
   readonly providerTurnOrdinal: number;
   readonly restartContinuationOfRunId?: RunId;
+  /** The provider command still in effect when a turn resumes, even on a fresh session. */
+  readonly continuedCommand?: string;
   readonly resume?: true;
   readonly attemptId: RunAttemptId;
   readonly rootNodeId: NodeId;
@@ -1089,6 +1091,10 @@ export interface ProviderAdapterSessionRuntime {
    * arrive as references the agent reads with a tool.
    */
   readonly prefersMessageReferences?: boolean;
+  /** Name an opening command that starts or replaces a provider mode on restart or Resume. */
+  readonly commandForContinuation?: (
+    message: Omit<ProviderAdapterTurnMessage, "messageId">,
+  ) => string | undefined;
   /** Whether the running provider can confirm which restart prompt it recorded. */
   readonly supportsRestartSteerReceipts?: () => boolean;
   /** Native steers stay pending from submission until this session reports a receipt. */

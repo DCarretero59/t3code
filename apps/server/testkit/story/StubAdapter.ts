@@ -190,6 +190,8 @@ export const make = (input: {
           capabilities,
         }),
         prefersMessageReferences: input.config.prefersMessageReferences === true,
+        commandForContinuation: (message) =>
+          message.createdBy === "user" ? message.text : undefined,
         supportsRestartSteerReceipts: () => driver === "codex",
         reportsSteerAcceptance: input.config.reportsSteerAcceptance === true,
         ...(input.config.backgroundTasksEndWithProcess === true
@@ -249,7 +251,10 @@ export const make = (input: {
                 turn: ProviderAdapter.ProviderAdapterResumeTurnInput,
               ) {
                 const startedAt = yield* DateTime.now;
-                yield* calls.suspend("resumeTurn", threadOf(turn.providerThread));
+                yield* calls.suspend("resumeTurn", {
+                  ...threadOf(turn.providerThread),
+                  continuedCommand: turn.continuedCommand,
+                });
                 rememberTurn(turn, startedAt);
               }),
             }
@@ -265,6 +270,7 @@ export const make = (input: {
             createdBy: turn.message.createdBy,
             creationSource: turn.message.creationSource,
             scheduledTaskId: turn.message.scheduledTaskId,
+            continuedCommand: turn.continuedCommand,
             ...base,
             threadId: turn.threadId,
             runId: turn.runId,

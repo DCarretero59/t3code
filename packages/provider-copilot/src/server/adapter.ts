@@ -238,6 +238,7 @@ interface ActiveTurn {
   prompted: boolean;
   readonly compacting: boolean;
   readonly saving: boolean;
+  readonly planning: boolean;
   readonly unreadSteers: Set<ProviderAdapter.ProviderAdapterTurnMessage["messageId"]>;
   /** Copilot's own id for each message sent, the only one it gives for a message it refuses. */
   readonly sent: Map<string, SentMessage>;
@@ -672,8 +673,15 @@ const expandCommands = Effect.fnUntraced(function* (
     switch (result.kind) {
       case "agent-prompt":
       case "text":
-      case "completed":
         return result;
+      case "completed":
+        return result.mode === "plan"
+          ? {
+              kind: "text" as const,
+              markdown: true,
+              text: "Use `/plan <task>` to plan one turn. For example, `/plan Add tests for the retry logic`.",
+            }
+          : result;
       case "select-subcommand":
         return {
           kind: "text" as const,
@@ -700,7 +708,13 @@ const expandCommands = Effect.fnUntraced(function* (
   const prompt = [text, ...prompts.filter((entry) => entry !== undefined)].join("\n\n");
   return prompt === text
     ? undefined
-    : { kind: "agent-prompt" as const, prompt, displayPrompt: text, notice: undefined };
+    : {
+        kind: "agent-prompt" as const,
+        prompt,
+        displayPrompt: text,
+        notice: undefined,
+        mode: undefined,
+      };
 });
 
 // Continuations and manual compactions have a stored event instead of a user prompt.
@@ -3288,6 +3302,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         return {
           kind: "send" as const,
           notice: result?.notice,
+          planning: result?.mode === "plan",
           message: {
             prompt,
             ...(result === undefined ? {} : { displayPrompt: result.displayPrompt }),
@@ -3438,6 +3453,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           prompted: false,
           compacting,
           saving: prompt !== undefined && prompt.kind !== "send" && state.persistence !== "saved",
+          planning:
+            (prompt?.kind === "send" && prompt.planning) || turnInput.continuedCommand === "plan",
           unreadSteers: new Set(),
           sent: new Map(),
           models: new Set(),
@@ -3463,7 +3480,12 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         if (prompt?.kind === "send") {
           yield* copilotCall("session.send", () =>
             // A queued message waits until every background shell and agent has ended.
-            session.send({ ...prompt.message, mode: "immediate", clientTurnId: nativeTurnId }),
+            session.send({
+              ...prompt.message,
+              ...(turn.planning ? { agentMode: "plan" } : {}),
+              mode: "immediate",
+              clientTurnId: nativeTurnId,
+            }),
           ).pipe(
             Effect.map((id) => turn.sent.set(id, "prompt")),
             Effect.onError(() =>
@@ -3710,6 +3732,16 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
         reportsSteerAcceptance: true,
+        commandForContinuation: (message) => {
+          const command = SLASH_COMMAND.exec(message.text);
+          if (!command || !isDirectUserMessage(message)) return undefined;
+          const local = sessionCommand(message, command);
+          if (local === "plan" && !command[2]) return undefined;
+          return (
+            local ??
+            COPILOT_PROMPT_COMMANDS.find(({ name }) => name === command[1]?.toLowerCase())?.name
+          );
+        },
         getModelContextWindow: (selection) =>
           selection.instanceId === options.instanceId
             ? copilotContextWindow(selection, options.getModels?.() ?? [])
@@ -3864,7 +3896,12 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 }
                 turn.unreadSteers.add(messageId);
                 yield* copilotCall("session.steer", () =>
-                  session.send({ ...prompt.message, mode: "immediate", clientTurnId: messageId }),
+                  session.send({
+                    ...prompt.message,
+                    ...(turn.planning ? { agentMode: "plan" } : {}),
+                    mode: "immediate",
+                    clientTurnId: messageId,
+                  }),
                 ).pipe(
                   Effect.map((id) => turn.sent.set(id, messageId)),
                   Effect.onError(() => Effect.sync(() => turn.unreadSteers.delete(messageId))),
