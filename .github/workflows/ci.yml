@@ -29,6 +29,9 @@ jobs:
       desktop_launch: ${{ steps.detect.outputs.desktop_launch }}
       test: ${{ steps.detect.outputs.test }}
       test_packages: ${{ steps.detect.outputs.test_packages }}
+      test_clients: >-
+        ${{ github.repository != 'pingdotgg/t3code' && steps.detect.outputs.test != 'false' &&
+          (steps.detect.outputs.test_packages == '' || steps.detect.outputs.split_test == 'true') }}
       test_web: ${{ steps.detect.outputs.test_web }}
       test_server: ${{ steps.detect.outputs.test_server }}
       rust: ${{ steps.detect.outputs.rust }}
@@ -368,8 +371,9 @@ jobs:
   # below. `--parallel` drops the package dependency ordering that `vp run`
   # applies by default: these `test` tasks declare no `dependsOn` and resolve
   # workspace deps from source, so ordering only bought us idle runners between
-  # dependency layers. The concurrency limit stays at the default 4 so peak load
-  # per runner is unchanged.
+  # dependency layers. On smaller fork runners, giving mobile and client-runtime
+  # their own runner avoids competing with other packages for CPU without
+  # queuing the rest of the suite behind them.
   test:
     permissions:
       contents: read
@@ -379,7 +383,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: *linux_large
     timeout-minutes: 10
-    steps:
+    env:
+      SUITE: ${{ needs.changes.outputs.test_clients == 'true' && 'other' || 'packages' }}
+    steps: &package_test_steps
       - name: Checkout
         env:
           SPARSE_PATTERNS: |
@@ -389,16 +395,15 @@ jobs:
         run: *shallow_checkout
 
       - uses: ./.github/actions/setup-apt-mirrors
-        if: >-
-          needs.changes.outputs.test_packages == '' ||
-          contains(needs.changes.outputs.test_packages, '@t3tools/desktop')
+        if: &test_desktop >-
+          env.SUITE != 'clients' &&
+          (needs.changes.outputs.test_packages == '' ||
+          contains(needs.changes.outputs.test_packages, '@t3tools/desktop'))
 
       # The desktop tests compile the browser secret helper. The install runs in
       # the background while Vite+ installs; the step before the tests waits for it.
       - name: Start installing browser secret helper build libraries
-        if: >-
-          needs.changes.outputs.test_packages == '' ||
-          contains(needs.changes.outputs.test_packages, '@t3tools/desktop')
+        if: *test_desktop
         run: |
           # Fetch only the indexes these main and universe packages need. The full set is ~42 MB,
           # which a slow mirror can stretch past the wait below.
@@ -421,35 +426,32 @@ jobs:
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
         with:
+          save-pnpm-store: ${{ env.SUITE != 'clients' }}
           task-cache-read-token: ${{ secrets.T3_TASK_CACHE_READ_TOKEN }}
 
       # electron's install.js (run by ensure:electron) reads this cache before it
       # downloads from GitHub. The key changes only with the Electron version.
       - name: Restore Electron download
-        if: >-
-          needs.changes.outputs.test_packages == '' ||
-          contains(needs.changes.outputs.test_packages, '@t3tools/desktop')
+        if: *test_desktop
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/electron
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('node_modules/.pnpm/electron@*/node_modules/electron/package.json') }}
 
       - name: Ensure Electron runtime is installed
-        if: >-
-          needs.changes.outputs.test_packages == '' ||
-          contains(needs.changes.outputs.test_packages, '@t3tools/desktop')
+        if: *test_desktop
         run: vp run --filter @t3tools/desktop ensure:electron
 
       - name: Test preview artifact validation
+        if: env.SUITE != 'clients'
         run: python3 -B .github/scripts/stage-preview-bundle.test.py
 
       - name: Test release checks
+        if: env.SUITE != 'clients'
         run: node --test .github/scripts/*.test.mjs .github/scripts/*.test.cjs
 
       - name: Finish installing browser secret helper build libraries
-        if: >-
-          needs.changes.outputs.test_packages == '' ||
-          contains(needs.changes.outputs.test_packages, '@t3tools/desktop')
+        if: *test_desktop
         timeout-minutes: 5
         run: |
           # Give up before the step timeout so a stuck install still prints its log.
@@ -462,7 +464,7 @@ jobs:
         uses: ./.github/actions/fork-test-results
         with:
           mode: restore
-          suite: packages
+          suite: ${{ env.SUITE == 'clients' && 'clients' || 'packages' }}
 
       # `changes` lists the affected packages, or nothing when all of them are.
       - name: Test
@@ -471,9 +473,14 @@ jobs:
         run: |
           set -o pipefail
           filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
-          if [[ -n "$TEST_PACKAGES" ]]; then
+          if [[ "$SUITE" == clients ]]; then
+            filters=(--filter @t3tools/mobile --filter @t3tools/client-runtime)
+          elif [[ -n "$TEST_PACKAGES" ]]; then
             filters=()
             for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
+          fi
+          if [[ "$SUITE" == other ]]; then
+            filters+=(--filter '!@t3tools/mobile' --filter '!@t3tools/client-runtime')
           fi
           # The runner's trace writer can crash on surrogate pairs in test output.
           vp run --parallel --concurrency-limit 4 "${filters[@]}" test 2>&1 | python3 -u -c '
@@ -486,14 +493,14 @@ jobs:
         uses: ./.github/actions/fork-test-results
         with:
           mode: save
-          suite: packages
+          suite: ${{ env.SUITE == 'clients' && 'clients' || 'packages' }}
 
       # `@t3tools/client-runtime#test` is remotely cached, so run the wire benchmark
       # uncached whenever client-runtime is in scope so `Check` always gets its artifact.
       # It also runs after a failed suite: a budget regression must still publish its numbers.
       - name: Measure client wire benchmark
         if: >-
-          !cancelled() &&
+          !cancelled() && env.SUITE != 'other' &&
           (needs.changes.outputs.test_packages == '' ||
           contains(needs.changes.outputs.test_packages, '@t3tools/client-runtime'))
         working-directory: packages/client-runtime
@@ -504,7 +511,7 @@ jobs:
 
       - name: Detect client wire benchmark report
         id: client_wire_benchmark
-        if: always()
+        if: always() && env.SUITE != 'other'
         run: |
           if test -f "${{ runner.temp }}/client-wire-benchmark.json"; then
             echo "present=true" >> "$GITHUB_OUTPUT"
@@ -529,6 +536,21 @@ jobs:
           path: ${{ runner.temp }}/client-wire-benchmark.json
           if-no-files-found: ignore
           retention-days: 30
+
+  # Separate job results keep Check from accepting a partial matrix when a
+  # runner never picks up one of the jobs.
+  test_clients:
+    permissions:
+      contents: read
+      id-token: write
+    name: Test Mobile and Client Runtime
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_clients == 'true' }}
+    runs-on: *linux_large
+    timeout-minutes: 10
+    env:
+      SUITE: clients
+    steps: *package_test_steps
 
   # The web suite is the largest outside the server. In the shared Test job it
   # started last and ran alone for about 40s after everything else finished.
@@ -983,6 +1005,7 @@ jobs:
         lint,
         build,
         test,
+        test_clients,
         test_web,
         test_server,
         rust,
@@ -1006,7 +1029,8 @@ jobs:
           # macOS lint.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
             | {build: ["build", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
-            | all(to_entries[];
+            | ($gates.test_clients != "true" or (has("test") and has("test_clients")))
+              and all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
                   and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
