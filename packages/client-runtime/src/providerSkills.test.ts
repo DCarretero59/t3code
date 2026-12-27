@@ -99,18 +99,26 @@ describe("getProviderSlashCommandsForSlashMenu", () => {
     ).toEqual([{ name: "compact" }]);
   });
 
-  it("prefers a matching native Antigravity command and keeps the skill as a fallback", () => {
-    const driver = ProviderDriverKind.make("antigravity");
-    const skill = { name: "review", path: "/review/SKILL.md", enabled: true };
-    const command = { name: "Review" };
-    const skillItem = { type: "skill", skill };
-    const commandItem = { type: "provider-slash-command", command };
+  it.each([
+    ["antigravity", "review", false],
+    ["githubCopilot", "env", true],
+  ] as const)(
+    "prefers a matching native %s command and keeps the skill as a fallback",
+    (provider, name, keepWhenHidden) => {
+      const driver = ProviderDriverKind.make(provider);
+      const skill = { name, path: `/${name}/SKILL.md`, enabled: true };
+      const command = { name: name.toUpperCase() };
+      const skillItem = { type: "skill", skill };
+      const commandItem = { type: "provider-slash-command", command };
 
-    expect(getProviderSlashCommandsForSlashMenu([command], [skill], driver)).toEqual([command]);
-    expect(dedupeSlashMenuItems([skillItem, commandItem])).toEqual([commandItem]);
-    expect(dedupeSlashMenuItems([skillItem])).toEqual([skillItem]);
-    expect(getProviderSlashCommandsForSlashMenu([command], [skill], driver, false)).toEqual([]);
-  });
+      expect(getProviderSlashCommandsForSlashMenu([command], [skill], driver)).toEqual([command]);
+      expect(dedupeSlashMenuItems([skillItem, commandItem])).toEqual([commandItem]);
+      expect(dedupeSlashMenuItems([skillItem])).toEqual([skillItem]);
+      expect(getProviderSlashCommandsForSlashMenu([command], [skill], driver, false)).toEqual(
+        keepWhenHidden ? [command] : [],
+      );
+    },
+  );
 });
 
 describe("workspace provider snapshots", () => {

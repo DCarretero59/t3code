@@ -29,7 +29,7 @@ import {
   withCopilotAgents,
 } from "./models.ts";
 import {
-  COPILOT_PROMPT_COMMANDS,
+  COPILOT_BUILTIN_COMMANDS,
   COPILOT_PROVIDER,
   copilotCall,
   CopilotSdk,
@@ -54,7 +54,7 @@ const PRESENTATION = {
 
 const COPILOT_SLASH_COMMANDS = [
   { ...COMPACT_SLASH_COMMAND, input: { hint: "Optional instructions" } },
-  ...COPILOT_PROMPT_COMMANDS,
+  ...COPILOT_BUILTIN_COMMANDS,
 ];
 
 const PLAN_LABELS: Readonly<Record<string, string>> = {

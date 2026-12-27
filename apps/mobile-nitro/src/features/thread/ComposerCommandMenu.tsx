@@ -311,13 +311,14 @@ function slashItems(input: {
   const local = (
     command: "side" | "btw" | "clear" | "fork" | "usage" | "secret" | "wrapped",
     description: string,
+    name: string = command,
   ) => {
-    if (command.includes(query)) {
+    if (name.includes(query)) {
       items.push({
         id: `cmd:${command}`,
         type: "command",
         command,
-        label: `/${command}`,
+        label: `/${name}`,
         description,
       });
     }
@@ -348,7 +349,10 @@ function slashItems(input: {
       if (command.name === "clear" && input.local.offersFreshSession) continue;
       // Opens the Usage tab; sent as text, the provider would not know it.
       if (command.name === USAGE_LIMITS_COMMAND.name) {
-        if (input.local.offersUsageLimits) local("usage", command.description ?? "");
+        if (input.local.offersUsageLimits) {
+          const hasNativeUsage = commands.some((item) => item.name === "usage");
+          local("usage", command.description ?? "", hasNativeUsage ? command.name : "usage");
+        }
         continue;
       }
       if (command.name === "compact" && !input.local.hasCompactableConversation) continue;

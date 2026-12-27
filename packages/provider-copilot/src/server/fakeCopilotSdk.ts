@@ -9,6 +9,7 @@ import {
   CopilotSdk,
   CopilotSdkError,
   type CopilotClientHandle,
+  type CopilotCommandResult,
   type CopilotEvent,
   type CopilotMessageOptions,
   type CopilotSessionHandle,
@@ -30,7 +31,6 @@ export class FakeCopilotSession {
   trustedExclusions: ReadonlyArray<string> | undefined;
   tasks: ReadonlyArray<CopilotTask> = [];
   todos: ReadonlyArray<CopilotTodo> = [];
-  skills: Readonly<Record<string, string>> = {};
   disconnected = false;
   canCancelTask = true;
   readonly sessionId: string;
@@ -64,7 +64,10 @@ export class FakeCopilotSession {
       data,
       ...extra,
     } as unknown as CopilotEvent;
-    if (extra.ephemeral !== true) this.history.push(event);
+    if (extra.ephemeral !== true) {
+      this.history.push(event);
+      if (type === "user.message") this.runtime.saved.add(this.sessionId);
+    }
     this.options.events?.onEvent?.(event);
     return event.id;
   }
@@ -160,11 +163,17 @@ export class FakeCopilotSession {
         return true;
       },
       abortCompaction: () => call("abortCompaction"),
-      commandNames: async () => Object.keys(this.skills),
-      commandPrompt: async (name) => {
-        const prompt = this.skills[name];
-        if (prompt === undefined) throw new Error("Unknown command");
-        return prompt;
+      listCommands: async () => [
+        ...Object.keys(this.runtime.commands).map((name) => ({ kind: "builtin" as const, name })),
+        ...Object.keys(this.runtime.skills).map((name) => ({ kind: "skill" as const, name })),
+      ],
+      invokeCommand: async (name, input) => {
+        const prompt = this.runtime.skills[name];
+        if (prompt !== undefined)
+          return { kind: "agent-prompt", prompt, displayPrompt: `/${name}` };
+        const invoke = this.runtime.commands[name];
+        if (invoke === undefined) throw new Error("Unknown command");
+        return invoke(input);
       },
     };
   }
@@ -173,6 +182,11 @@ export class FakeCopilotSession {
 /** Stands in for the CLI behind the SDK: sessions live here and outlast the handles to them. */
 export class FakeCopilotRuntime {
   eventCount = 0;
+  readonly saved = new Set<string>();
+  skills: Readonly<Record<string, string>> = {};
+  commands: Readonly<
+    Record<string, (input: string) => CopilotCommandResult | Promise<CopilotCommandResult>>
+  > = {};
   dead = false;
   trustsProject = false;
   openElsewhere = false;
@@ -249,9 +263,12 @@ export class FakeCopilotRuntime {
     agents: async () => [],
     projectAgentServers: async () => this.agentServers,
     createSession: async (options) => this.open(options.sessionId, options, []),
+    saveSession: async (id) => {
+      this.saved.add(id);
+    },
     resumeSession: async (id, options) => {
       const known = this.sessions.findLast((session) => session.sessionId === id);
-      if (known === undefined) {
+      if (known === undefined || !this.saved.has(id)) {
         throw new CopilotSdkError({ operation: "resume", reason: "session_missing" });
       }
       return this.open(id, options, known.history);
@@ -265,6 +282,7 @@ export class FakeCopilotRuntime {
           ? source.history.length
           : source.history.findIndex((event) => event.id === toEventId);
       const forkId = `${id}-fork`;
+      this.saved.add(forkId);
       this.sessions.push(
         new FakeCopilotSession(forkId, source.options, this, source.history.slice(0, end)),
       );

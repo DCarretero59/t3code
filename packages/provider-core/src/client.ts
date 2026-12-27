@@ -52,8 +52,8 @@ export interface ProviderClientDefinition {
   readonly featured?: boolean;
   /** ACP Registry entries for this same agent, left out of Add provider's Registry list. */
   readonly acpRegistryAgentIds?: ReadonlyArray<string>;
-  /** `true` when a command sharing a skill's name runs natively, so composers offer it over the skill. */
-  readonly nativeCommandsShadowSkills?: boolean;
+  /** When to offer a native command over a skill with the same name in the slash menu. */
+  readonly nativeCommandsShadowSkills?: "always" | "when-skills-visible";
   readonly isFreshSessionCommand?: (text: string) => boolean;
 }
 

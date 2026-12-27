@@ -55,6 +55,11 @@ export const copilotRetryReason = (event: {
     : undefined;
 
 export type CopilotSessionOptions = Omit<Parameters<SdkClient["resumeSession"]>[1], "canvases">;
+export type CopilotCommand = Pick<
+  Awaited<ReturnType<SdkSession["rpc"]["commands"]["list"]>>["commands"][number],
+  "kind" | "name"
+>;
+export type CopilotCommandResult = Awaited<ReturnType<SdkSession["rpc"]["commands"]["invoke"]>>;
 export type CopilotMessageOptions = Exclude<Parameters<SdkSession["send"]>[0], string>;
 export type CopilotModel = Awaited<ReturnType<SdkClient["listModels"]>>[number];
 export type CopilotQuota = Awaited<ReturnType<SdkRpc["account"]["getQuota"]>>;
@@ -188,7 +193,6 @@ export function copilotEnvironmentProvider(
 type AutoCatalog = NonNullable<Awaited<ReturnType<SdkRpc["models"]["list"]>>["auto"]>;
 export type CopilotAutoTier = AutoCatalog["tiers"][number] & { readonly isDefault: boolean };
 
-/** Copilot's own commands that stand for a prompt. The others act on its terminal interface. */
 export const COPILOT_PROMPT_COMMANDS = [
   { name: "review", description: "Review your changes with Copilot's code review agent" },
   { name: "security-review", description: "Check your changes for security vulnerabilities" },
@@ -197,9 +201,14 @@ export const COPILOT_PROMPT_COMMANDS = [
   { name: "init", description: "Write Copilot instructions for this repository" },
 ] as const;
 
-const PROMPT_COMMANDS: ReadonlySet<string> = new Set(
-  COPILOT_PROMPT_COMMANDS.map(({ name }) => name),
-);
+export const COPILOT_SESSION_COMMANDS = [
+  { name: "usage", description: "Show requests and changes in this Copilot session" },
+  { name: "context", description: "Show how Copilot is using the context window" },
+  { name: "env", description: "List the instructions, tools, and extensions Copilot loaded" },
+  { name: "list-dirs", description: "List the directories Copilot can access" },
+] as const;
+
+export const COPILOT_BUILTIN_COMMANDS = [...COPILOT_PROMPT_COMMANDS, ...COPILOT_SESSION_COMMANDS];
 
 export interface CopilotAgent {
   readonly id: string;
@@ -262,10 +271,8 @@ export interface CopilotSessionHandle {
   readonly compact: (instructions?: string) => Promise<boolean>;
   /** `abort` leaves a running `compact` alone. */
   readonly abortCompaction: () => Promise<void>;
-  /** The skills, and those of Copilot's own commands that T3 offers. */
-  readonly commandNames: () => Promise<ReadonlyArray<string>>;
-  /** The prompt a skill or command stands for, as when it is invoked in Copilot's own CLI. */
-  readonly commandPrompt: (name: string, input: string) => Promise<string>;
+  readonly listCommands: () => Promise<ReadonlyArray<CopilotCommand>>;
+  readonly invokeCommand: (name: string, input: string) => Promise<CopilotCommandResult>;
 }
 
 export interface CopilotClientHandle {
@@ -305,6 +312,7 @@ export interface CopilotClientHandle {
   readonly createSession: (
     options: CopilotSessionOptions & { readonly sessionId: string },
   ) => Promise<CopilotSessionHandle>;
+  readonly saveSession: (sessionId: string) => Promise<void>;
   readonly resumeSession: (
     sessionId: string,
     options: CopilotSessionOptions,
@@ -335,6 +343,11 @@ export class CopilotSdkError extends Schema.TaggedError<CopilotSdkError>()("Copi
     "unsupported_version",
     "not_signed_in",
     "session_missing",
+    "init_suppress_attachments",
+    "init_suppress_save",
+    "init_suppress_unconfirmed",
+    "save_before_reload",
+    "session_busy",
     "request_failed",
   ]),
   /** The version that ran, when `unsupported_version` could still read it. */
@@ -363,6 +376,16 @@ export function copilotFailureMessage({ reason, operation, version }: CopilotSdk
       return "GitHub Copilot is not signed in. Sign in from Settings > Providers, then try again.";
     case "session_missing":
       return "GitHub Copilot no longer has this conversation.";
+    case "init_suppress_save":
+      return "GitHub Copilot could not save this session. The preference is unchanged. Send /init suppress again to retry.";
+    case "init_suppress_unconfirmed":
+      return "GitHub Copilot didn't confirm whether /init suggestions are off. It's safe to send /init suppress again. If that fails, check that Copilot can write to its settings folder.";
+    case "init_suppress_attachments":
+      return "Send /init suppress without attachments.";
+    case "save_before_reload":
+      return "GitHub Copilot could not save this session before reloading. Try again when Copilot can save the session.";
+    case "session_busy":
+      return "GitHub Copilot is busy and cannot apply the new settings. Wait for background work to finish or use Stop, then try again.";
     case "request_failed":
       return `GitHub Copilot request failed (${operation}).`;
   }
@@ -677,26 +700,9 @@ function sessionHandle(
     abortCompaction: async () => {
       await session.rpc.history.abortManualCompaction();
     },
-    commandNames: async () =>
-      (
-        await session.rpc.commands.list({ includeSkills: true, includeBuiltins: true })
-      ).commands.flatMap(({ kind, name }) =>
-        kind === "skill" || (kind === "builtin" && PROMPT_COMMANDS.has(name)) ? [name] : [],
-      ),
-    commandPrompt: async (name, input) => {
-      const result = await session.rpc.commands.invoke({ name, input });
-      switch (result.kind) {
-        case "agent-prompt":
-          return result.prompt;
-        // Copilot answers this way when it cannot run the command, such as without its topic.
-        case "text":
-          throw new Error(result.text);
-        case "completed":
-          throw new Error(result.message ?? `/${name} gave the agent nothing to do.`);
-        default:
-          throw new Error(`/${name} works only in Copilot's own CLI.`);
-      }
-    },
+    listCommands: async () =>
+      (await session.rpc.commands.list({ includeSkills: true, includeBuiltins: true })).commands,
+    invokeCommand: (name, input) => session.rpc.commands.invoke({ name, input }),
   };
 }
 
@@ -996,6 +1002,9 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
         ),
         endProcessTree,
       ),
+    saveSession: async (sessionId) => {
+      await client.rpc.sessions.save({ sessionId, force: true });
+    },
     resumeSession: async (sessionId, options) =>
       sessionHandle(
         await openOnModel(

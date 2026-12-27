@@ -1,9 +1,10 @@
 import { CopilotClient } from "@microsoft/copilot-sdk";
 import { assert, describe, it, vi } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -24,6 +25,8 @@ import {
   CopilotSdk,
   copilotEnvironmentProvider,
   copilotInstanceEnvironment,
+  isCopilotSdkError,
+  type CopilotCommandResult,
   type CopilotMessageOptions,
 } from "./sdk.ts";
 
@@ -750,8 +753,157 @@ describe("CopilotAdapter", () => {
           const ended = command();
           assert.isTrue(ended?.type === "command_execution");
           assert.include(ended, { output: "1 failed\n", exitCode: 1 });
+          assert.isFalse(yield* harness.session.hasPendingBackgroundWork ?? Effect.succeed(true));
         }),
       ),
+    );
+
+    it.effect.each(["confirmed before exit", "confirmed after exit", "interrupted"] as const)(
+      "settles a buffered command when Stop is %s",
+      (outcome) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, harness, thread } = yield* open({});
+            let listed = false;
+            const started = Promise.withResolvers<void>();
+            const cancelled = Promise.withResolvers<boolean>();
+            const create = copilot.client.createSession;
+            vi.spyOn(copilot.client, "createSession").mockImplementationOnce(async (options) => ({
+              ...(await create(options)),
+              tasks: async () => {
+                if (!listed) throw new Error("Task list unavailable");
+                return [];
+              },
+              cancelTask: async () => {
+                started.resolve();
+                return cancelled.promise;
+              },
+            }));
+            yield* thread.turn("Hello");
+            const { session } = copilot;
+            const notice = session.emit("system.notification", {
+              content: "Run the tests",
+              kind: { type: "new_inbox_message" },
+            });
+            session.emit("assistant.turn_start", { turnId: "0" });
+            yield* (yield* ProviderContinuationRequests).take;
+            session.emit("tool.execution_start", {
+              toolCallId: "shell-1",
+              toolName: "bash",
+              arguments: { command: "make test", mode: "async" },
+            });
+            session.emit("tool.execution_complete", {
+              toolCallId: "shell-1",
+              success: true,
+              result: { content: "Started", structuredContent: { shellId: "tests" } },
+            });
+            yield* harness.awaitEventOf(
+              "provider_thread.updated",
+              ({ providerThread }) =>
+                providerThread.pendingBackgroundTasks?.[0]?.command === "make test",
+            );
+            const stop = harness.session.stopTask;
+            assert.isDefined(stop);
+            session.emit(
+              "tool.shell_output",
+              { toolCallId: "shell-1", text: "Running tests\n" },
+              { ephemeral: true },
+            );
+            const stopping = yield* stop({
+              providerThread: thread.currentProviderThread(),
+              taskId: "tests",
+            }).pipe(Effect.forkScoped);
+            yield* Effect.promise(() => started.promise);
+            const pending = harness.events().length;
+            if (outcome === "confirmed before exit") {
+              cancelled.resolve(true);
+              yield* Fiber.join(stopping);
+            }
+            if (outcome !== "interrupted") {
+              session.emit("system.notification", {
+                content: "done",
+                kind: { type: "shell_completed", shellId: "tests", exitCode: 143 },
+              });
+            }
+            session.say("Started");
+            session.idle();
+            yield* thread.turn("", { createdBy: "agent", creationSource: "provider" });
+            assert.equal(harness.providerTurns().at(-1)?.nativeTurnRef?.nativeId, `wake:${notice}`);
+            if (outcome === "interrupted") {
+              listed = true;
+              session.emit("session.background_tasks_changed");
+            }
+            yield* harness.awaitEventOf(
+              "provider_thread.updated",
+              (event) =>
+                harness.events().indexOf(event) >= pending &&
+                event.providerThread.pendingBackgroundTasks?.length === 0,
+            );
+            if (outcome !== "confirmed before exit") {
+              session.emit("system.notification", {
+                content: "done",
+                kind: { type: "agent_idle", agentId: "finished", agentType: "explore" },
+              });
+              session.emit("session.title_changed", { title: "Tests" });
+              session.emit(
+                "tool.shell_output",
+                { toolCallId: "shell-1", text: "Stopping\n" },
+                { ephemeral: true },
+              );
+              yield* harness.awaitEventOf(
+                "command_output.delta",
+                ({ chunk }) => chunk === "Stopping\n",
+              );
+            }
+            if (outcome === "confirmed after exit") {
+              session.emit("assistant.turn_start", { turnId: "1" });
+              yield* (yield* ProviderContinuationRequests).take;
+              session.say("Stopped");
+              session.idle();
+              yield* thread.turn("", { createdBy: "agent", creationSource: "provider" });
+              yield* thread.resume({
+                runtimePolicy: { workspace: { folders: [], extraRoots: ["/extra"] } },
+              });
+              assert.isFalse(session.disconnected);
+              cancelled.resolve(true);
+              yield* Fiber.join(stopping);
+            } else if (outcome === "interrupted") {
+              copilot.openElsewhere = true;
+              yield* thread.resume();
+              copilot.openElsewhere = false;
+              const refused = yield* Effect.flip(thread.startTurn("Continue"));
+              assert.isTrue(
+                refused._tag === "ProviderAdapterTurnStartError" && refused.refusedBeforePrompt,
+              );
+              assert.isFalse(session.disconnected);
+              yield* TestClock.adjust("3 seconds");
+              session.emit("system.notification", {
+                content: "done",
+                kind: { type: "shell_detached_completed", shellId: "tests" },
+              });
+              yield* Fiber.interrupt(stopping);
+              yield* TestClock.adjust("3 seconds");
+            }
+            const { turnItem } = yield* harness.awaitEventOf(
+              "turn_item.updated",
+              ({ turnItem }) =>
+                turnItem.type === "command_execution" && turnItem.status !== "running",
+            );
+            assert.include(turnItem, {
+              status: outcome === "interrupted" ? "completed" : "interrupted",
+              output:
+                outcome === "confirmed before exit"
+                  ? "Running tests\n"
+                  : "Running tests\nStopping\n",
+            });
+            assert.isFalse(yield* harness.session.hasPendingBackgroundWork ?? Effect.succeed(true));
+            if (outcome === "interrupted") {
+              assert.equal((yield* thread.turn("Retry")).terminal.status, "completed");
+              assert.isTrue(session.disconnected);
+              assert.equal(copilot.session.sessionId, session.sessionId);
+            }
+          }),
+        ),
     );
 
     it.effect("keeps track of a finished agent that is given more work", () =>
@@ -786,6 +938,29 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect("removes write access while an agent keeps running after a refused send", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({
+            runtimeMode: "auto-accept-edits",
+            onSend: startBackgroundAgent,
+          });
+          yield* thread.turn("Launch an agent");
+          const first = copilot.session;
+          yield* Effect.flip(
+            thread.startTurn("Continue", { runtimePolicy: { runtimeMode: "approval-required" } }),
+          );
+          assert.deepEqual(first.permissionModes, ["manual", "manual"]);
+          assert.equal(harness.subagents().at(-1)?.status, "running");
+          assert.isFalse(first.disconnected);
+          assert.lengthOf(
+            first.calls.filter((call) => call.startsWith("send:")),
+            1,
+          );
+        }),
+      ),
+    );
+
     it.effect("delivers a background result after the access mode changed", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -796,13 +971,18 @@ describe("CopilotAdapter", () => {
           yield* thread.turn("Launch an agent");
           finishBackgroundAgent(copilot.session);
           yield* (yield* ProviderContinuationRequests).take;
+          const changed = { runtimePolicy: { runtimeMode: "full-access" } } as const;
+          const modes = [...copilot.session.permissionModes];
+          yield* thread.resume(changed);
+          yield* Effect.flip(thread.startTurn("Continue", changed));
           const wake = yield* thread.turn("", {
+            ...changed,
             createdBy: "agent",
             creationSource: "provider",
-            runtimePolicy: { runtimeMode: "full-access" },
           });
           assert.include(harness.assistantText(wake.turn), "two files");
           assert.lengthOf(copilot.sessions, 1);
+          assert.deepEqual(copilot.session.permissionModes, modes);
         }),
       ),
     );
@@ -1161,6 +1341,10 @@ describe("CopilotAdapter", () => {
           session.tasks = [];
           yield* thread.rollback();
           assert.isEmpty(session.history);
+          assert.lengthOf(
+            session.calls.filter((call) => call === "cancelTask:agent-1"),
+            2,
+          );
         }),
       ),
     );
@@ -1383,6 +1567,539 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect("finishes /init suppress without asking the model and still sends /init", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sent: Array<CopilotMessageOptions> = [];
+          const { copilot, harness, thread } = yield* open({
+            onSend: (session, message) => {
+              sent.push(message);
+              session.reply(message, "ok");
+            },
+          });
+          copilot.commands = {
+            init: (input) =>
+              input === "suppress"
+                ? { kind: "text", text: "Init suggestion suppressed for this repository." }
+                : { kind: "agent-prompt", prompt: "Write instructions", displayPrompt: "/init" },
+          };
+          const { turn, terminal } = yield* thread.turn(" /INIT   SUPPRESS ");
+          assert.equal(terminal.status, "completed");
+          assert.equal(
+            harness.assistantText(turn),
+            "Init suggestion suppressed for this repository.",
+          );
+          assert.isEmpty(sent);
+          copilot.settings = { programmaticToolCalling: { value: true, default: false } };
+          yield* thread.turn("/init");
+          assert.lengthOf(sent, 1);
+          assert.include(sent[0], { prompt: "Write instructions", displayPrompt: "/init" });
+        }),
+      ),
+    );
+
+    it.effect("saves before suppression but keeps inspection replies when a save fails", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({});
+          const init = vi.fn(() => ({ kind: "text" as const, text: "Suppressed" }));
+          copilot.commands = { init, usage: () => ({ kind: "text", text: "Session usage" }) };
+          const save = vi.spyOn(copilot.client, "saveSession");
+          save.mockRejectedValueOnce(new Error("ENOENT: session file"));
+          const failure = yield* Effect.flip(thread.startTurn("/init suppress"));
+          assert.include(
+            makeProviderFailure({ cause: failure }).message,
+            "preference is unchanged",
+          );
+          assert.isEmpty(init.mock.calls);
+          assert.notInclude(copilot.session.calls, "send:immediate");
+          const previous = copilot.session;
+          save.mockRejectedValueOnce(new Error("Disk full"));
+          const usage = yield* thread.turn("/usage");
+          assert.equal(usage.terminal.status, "completed");
+          assert.equal(harness.assistantText(usage.turn), "Session usage");
+          assert.isTrue(
+            harness
+              .turnItems(usage.turn)
+              .some(
+                (item) => item.type === "system_notice" && item.message.includes("could not save"),
+              ),
+          );
+          const retry = yield* thread.turn("/init suppress", {
+            runtimePolicy: { runtimeMode: "full-access" },
+          });
+          assert.notStrictEqual(copilot.session, previous);
+          assert.equal(copilot.session.sessionId, previous.sessionId);
+          assert.equal(retry.terminal.status, "completed");
+          assert.equal(save.mock.calls.length, 3);
+          assert.equal(init.mock.calls.length, 1);
+          assert.equal(harness.assistantText(retry.turn), "Suppressed");
+          assert.isEmpty(copilot.session.history);
+        }),
+      ),
+    );
+
+    it.effect("times out each /init suppress stage without retrying or sending a prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({});
+          const saving = Promise.withResolvers<void>();
+          const reply = Promise.withResolvers<CopilotCommandResult>();
+          const save = vi.spyOn(copilot.client, "saveSession").mockReturnValueOnce(saving.promise);
+          const init = vi.fn(() => reply.promise);
+          copilot.commands = { init };
+          const attempt = () =>
+            thread.startTurn("/init suppress").pipe(Effect.flip, Effect.forkScoped);
+
+          const first = yield* attempt();
+          yield* TestClock.adjust("30 seconds");
+          const failedSave = yield* Fiber.join(first);
+          assert.include(
+            makeProviderFailure({ cause: failedSave }).message,
+            "preference is unchanged",
+          );
+          saving.resolve();
+          assert.isEmpty(init.mock.calls);
+
+          const second = yield* attempt();
+          yield* TestClock.adjust("30 seconds");
+          const missingReply = yield* Fiber.join(second);
+          assert.include(
+            makeProviderFailure({ cause: missingReply }).message,
+            "safe to send /init suppress again",
+          );
+          assert.equal(init.mock.calls.length, 1);
+          assert.isEmpty(harness.providerTurns());
+
+          copilot.commands = { init: () => ({ kind: "text", text: "Already suppressed" }) };
+          const retry = yield* thread.turn("/init suppress");
+          reply.resolve({ kind: "text", text: "Late reply" });
+          assert.equal(harness.assistantText(retry.turn), "Already suppressed");
+          assert.equal(save.mock.calls.length, 2);
+          assert.notInclude(copilot.session.calls, "send:immediate");
+        }),
+      ),
+    );
+
+    it.effect(
+      "keeps a local reply when Stop interrupts the save, then reloads with new roots",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread, harness } = yield* open({});
+            copilot.commands = { usage: () => ({ kind: "text", text: "Usage" }) };
+            const started = Promise.withResolvers<void>();
+            const saving = Promise.withResolvers<void>();
+            const save = vi.spyOn(copilot.client, "saveSession");
+            save.mockImplementationOnce(() => {
+              started.resolve();
+              return saving.promise;
+            });
+            const turn = yield* thread.startTurn("/usage");
+            yield* Effect.promise(() => started.promise);
+            const previous = copilot.session;
+            const declined = yield* Effect.flip(turn.steer("Hold on"));
+            assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+            yield* turn.interrupt({ requestRuntimeRestart: true });
+            saving.resolve();
+            assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+            assert.equal(harness.assistantText(turn), "Usage");
+            assert.notInclude(previous.calls, "abort");
+
+            const changed = {
+              runtimePolicy: { workspace: { folders: [], extraRoots: ["/extra"] } },
+            };
+            save.mockRejectedValueOnce(new Error("Disk full"));
+            const resumed = yield* thread.resume(changed);
+            assert.equal(resumed.nativeThreadRef?.nativeId, previous.sessionId);
+            assert.equal(save.mock.calls.length, 1);
+            const cause = yield* Effect.flip(thread.startTurn("Continue", changed));
+            assert.include(
+              makeProviderFailure({ cause }).message,
+              "Try again when Copilot can save the session.",
+            );
+            assert.isFalse(previous.disconnected);
+            assert.isEmpty(previous.history);
+            const next = yield* thread.turn("Continue", changed);
+            assert.equal(next.terminal.status, "completed");
+            assert.notStrictEqual(copilot.session, previous);
+            assert.equal(copilot.session.sessionId, previous.sessionId);
+            assert.include(
+              copilot.session.options.filesystem?.additionalDirectories ?? [],
+              "/extra",
+            );
+            yield* thread.turn("/usage", changed);
+            assert.equal(save.mock.calls.length, 3);
+          }),
+        ),
+    );
+
+    it.effect.each([{ saved: false }, { saved: true }])(
+      "blocks delivery under stale settings but adopts background results (saved: $saved)",
+      ({ saved }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread, harness } = yield* open({ runtimeMode: "full-access" });
+            copilot.commands = {
+              usage: () => {
+                copilot.session.emit("system.notification", {
+                  content: "done",
+                  kind: { type: "agent_idle" },
+                });
+                return { kind: "text", text: "Usage" };
+              },
+            };
+            if (!saved)
+              vi.spyOn(copilot.client, "saveSession").mockRejectedValueOnce(new Error("Disk full"));
+            yield* thread.turn("/usage");
+            const first = copilot.session;
+            const changed = { runtimePolicy: { runtimeMode: "approval-required" } } as const;
+            yield* thread.resume(changed);
+            assert.deepEqual(first.permissionModes, ["allow-all", "manual"]);
+            const offer = vi.fn();
+            const cause = yield* Effect.flip(
+              thread.startTurn("Continue", {
+                ...changed,
+                onPromptOffer: Effect.sync(offer),
+              }),
+            );
+            assert.isTrue(
+              cause._tag === "ProviderAdapterTurnStartError" && cause.refusedBeforePrompt,
+            );
+            assert.isEmpty(offer.mock.calls);
+            const failure = makeProviderFailure({ cause });
+            assert.equal(failure.code, "background_work_running");
+            assert.include(failure.message, "Stop");
+            assert.notInclude(first.calls, "send:immediate");
+            assert.isFalse(first.disconnected);
+
+            first.emit("assistant.turn_start", { turnId: "0" });
+            first.say("Background result");
+            yield* (yield* ProviderContinuationRequests).take;
+            const wake = yield* thread.startTurn("", {
+              ...changed,
+              createdBy: "agent",
+              creationSource: "provider",
+            });
+            assert.deepEqual(first.permissionModes, ["allow-all", "manual"]);
+            const declined = yield* Effect.flip(wake.steer("Continue"));
+            assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+            assert.notInclude(first.calls, "send:immediate");
+            first.idle();
+            yield* wake.awaitTerminal();
+            assert.include(harness.assistantText(wake), "Background result");
+            assert.strictEqual(copilot.session, first);
+
+            const retry = yield* thread.turn("Continue", changed);
+            assert.equal(retry.terminal.status, "completed");
+            assert.isTrue(first.disconnected);
+            assert.equal(copilot.session.sessionId, first.sessionId);
+            assert.isFalse(copilot.session.options.hooks?.enableRepositoryHooks);
+          }),
+        ),
+    );
+
+    it.effect.each(["full-access", "auto-accept-edits"] as const)(
+      "declines a steer after an unsaved wake switches from %s to supervised",
+      (runtimeMode) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread } = yield* open({ runtimeMode });
+            copilot.commands = { usage: () => ({ kind: "text", text: "Usage" }) };
+            vi.spyOn(copilot.client, "saveSession").mockRejectedValueOnce(new Error("Disk full"));
+            yield* thread.turn("/usage");
+            const first = copilot.session;
+            first.emit("assistant.turn_start", { turnId: "0" });
+            yield* (yield* ProviderContinuationRequests).take;
+            const wake = yield* thread.startTurn("", {
+              createdBy: "agent",
+              creationSource: "provider",
+            });
+            const modes = [...first.permissionModes];
+            yield* thread.resume({ runtimePolicy: { runtimeMode: "approval-required" } });
+            const declined = yield* Effect.flip(wake.steer("Continue"));
+            assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+            assert.notInclude(first.calls, "send:immediate");
+            assert.deepEqual(first.permissionModes, [...modes, "manual"]);
+            const answer = askToWrite(first, `${CWD}/a.ts`);
+            const pending = yield* wake.awaitRequest();
+            yield* wake.respond({ requestId: pending.id, decision: "decline" });
+            assert.equal((yield* Effect.promise(() => answer))?.kind, "reject");
+            first.idle();
+            yield* wake.awaitTerminal();
+          }),
+        ),
+    );
+
+    it.effect.each(["queued", "running"] as const)(
+      "fails a %s wake and reloads after Copilot cannot tighten permissions",
+      (phase) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread, harness } = yield* open({ runtimeMode: "full-access" });
+            const create = copilot.client.createSession;
+            vi.spyOn(copilot.client, "createSession").mockImplementationOnce(async (options) => {
+              const session = await create(options);
+              return {
+                ...session,
+                tasks: async () => {
+                  throw new Error("Task list unavailable");
+                },
+                setPermissionMode: async (mode, rules, workspace) => {
+                  const applied = await session.setPermissionMode(mode, rules, workspace);
+                  if (mode === "manual") {
+                    copilot.session.emit(
+                      "subagent.started",
+                      { toolCallId: "task-1", agentName: "explore", executionMode: "background" },
+                      { agentId: "agent-1" },
+                    );
+                    copilot.session.say("Late output");
+                    throw new Error("Could not configure permission rules");
+                  }
+                  return applied;
+                },
+              };
+            });
+            const { turn } = yield* thread.turn("Hello");
+            const first = copilot.session;
+            first.canCancelTask = false;
+            first.emit("assistant.turn_start", { turnId: "0" });
+            yield* (yield* ProviderContinuationRequests).take;
+            const changed = { runtimePolicy: { runtimeMode: "approval-required" } } as const;
+            const continuation = { createdBy: "agent", creationSource: "provider" } as const;
+            if (phase === "queued") {
+              yield* thread.resume(changed);
+              const failed = yield* Effect.flip(
+                thread.startTurn("", { ...continuation, ...changed }),
+              );
+              assert.isTrue(
+                failed._tag === "ProviderAdapterTurnStartError" &&
+                  isCopilotSdkError(failed.cause) &&
+                  failed.cause.operation === "permissions.setMode",
+              );
+              assert.isFalse(first.disconnected);
+              assert.deepEqual(thread.currentProviderThread().pendingBackgroundTasks, [
+                { kind: "subagent", taskId: "agent-1" },
+              ]);
+              first.canCancelTask = true;
+              yield* turn.interrupt({ requestRuntimeRestart: true });
+              assert.lengthOf(
+                first.calls.filter((call) => call === "cancelTask:agent-1"),
+                2,
+              );
+            } else {
+              const wake = yield* thread.startTurn("", continuation);
+              const answer = askToWrite(first, `${CWD}/file.ts`, true);
+              yield* wake.awaitRequest();
+              yield* thread.resume(changed);
+              assert.equal((yield* Effect.promise(() => answer))?.kind, "user-not-available");
+              assert.include(first.calls, "cancelTask:agent-1");
+              const terminal = yield* wake.awaitTerminal();
+              assert.isTrue(terminal.status === "failed" && terminal.childTurnsContinue);
+              assert.isTrue(
+                yield* harness.session.hasPendingBackgroundWork ?? Effect.succeed(false),
+              );
+              first.emit(
+                "subagent.completed",
+                { toolCallId: "task-1", agentName: "explore" },
+                { agentId: "agent-1" },
+              );
+              yield* harness.awaitEventOf(
+                "subagent.updated",
+                ({ subagent }) => subagent.status === "interrupted",
+              );
+            }
+            assert.isFalse(yield* harness.session.hasPendingBackgroundWork ?? Effect.succeed(true));
+            const retry = yield* thread.turn("Continue", changed);
+            assert.equal(retry.terminal.status, "completed");
+            assert.isTrue(first.disconnected);
+            assert.isFalse(copilot.session.options.hooks?.enableRepositoryHooks);
+            const answer = yield* Effect.promise(() => askToWrite(first, `${CWD}/file.ts`));
+            assert.equal(answer?.kind, "user-not-available");
+          }),
+        ),
+    );
+
+    it.effect("does not mark an ambiguous Copilot send failure as refused before the prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { thread } = yield* open({
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              throw new Error("Lost acknowledgement");
+            },
+          });
+          const cause = yield* Effect.flip(thread.startTurn("Continue"));
+          assert.isTrue(
+            cause._tag === "ProviderAdapterTurnStartError" && !cause.refusedBeforePrompt,
+          );
+        }),
+      ),
+    );
+
+    it.effect("a resume queued behind a command leaves its pending save for turn startup", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, thread } = yield* open({});
+          copilot.commands = { usage: () => ({ kind: "text", text: "Usage" }) };
+          const offered = Promise.withResolvers<void>();
+          const proceed = Promise.withResolvers<void>();
+          const saving = Promise.withResolvers<void>();
+          vi.spyOn(copilot.client, "saveSession").mockReturnValueOnce(saving.promise);
+          const starting = yield* thread
+            .startTurn("/usage", {
+              onPromptOffer: Effect.promise(() => {
+                offered.resolve();
+                return proceed.promise;
+              }),
+            })
+            .pipe(Effect.forkScoped);
+          yield* Effect.promise(() => offered.promise);
+          const settings = vi.spyOn(copilot.client, "settings");
+          const resume = yield* thread.resume().pipe(Effect.forkChild({ startImmediately: true }));
+          proceed.resolve();
+          const turn = yield* Fiber.join(starting);
+          yield* Fiber.join(resume);
+          saving.resolve();
+          assert.equal((yield* turn.awaitTerminal()).status, "completed");
+          assert.isEmpty(settings.mock.calls);
+        }),
+      ),
+    );
+
+    it.effect("only changes the folder with a standalone user /init suppress", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, thread } = yield* open({});
+          const init = vi.fn(() => ({ kind: "text" as const, text: "Suppressed" }));
+          copilot.commands = { init };
+          const cause = yield* Effect.flip(
+            thread.startTurn(" /INIT   SUPPRESS ", {
+              attachments: [
+                {
+                  type: "file",
+                  id: "doc",
+                  name: "doc.txt",
+                  mimeType: "text/plain",
+                  sizeBytes: 1,
+                },
+              ],
+            }),
+          );
+          assert.equal(
+            makeProviderFailure({ cause }).message,
+            "Send /init suppress without attachments.",
+          );
+          assert.isEmpty(copilot.sessions);
+          yield* thread.turn("/init suppress", { createdBy: "agent", creationSource: "mcp" });
+          yield* thread.turn("/init suppress", { creationSource: "server" });
+          yield* thread.turn("/init suppress", {
+            scheduledTaskId: ScheduledTaskId.make("daily"),
+          });
+          assert.equal(init.mock.calls.length, 0);
+          yield* thread.turn("/init suppress", { creationSource: "mobile" });
+          assert.equal(init.mock.calls.length, 1);
+        }),
+      ),
+    );
+
+    it.effect("shows Copilot's local output and notices without sending a prompt", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({});
+          copilot.commands = {
+            usage: () => ({ kind: "text", text: "\x1b[1mSession Usage\x1b[0m\nRequests: 0" }),
+            env: () => ({ kind: "text", text: "**Skills**\n\nNo skills loaded.", markdown: true }),
+            context: () => ({ kind: "completed", message: "No context yet." }),
+            research: () => {
+              throw new Error(
+                "Request session.commands.invoke failed with message: Usage: /research <topic>",
+              );
+            },
+          };
+          const usage = yield* thread.turn(" /USAGE ");
+          assert.equal(harness.assistantText(usage.turn), "```\nSession Usage\nRequests: 0\n```");
+          const env = yield* thread.turn("/env", { creationSource: "mobile" });
+          assert.equal(harness.assistantText(env.turn), "**Skills**\n\nNo skills loaded.");
+          const context = yield* thread.turn("/context");
+          assert.equal(context.terminal.status, "completed");
+          assert.isEmpty(harness.assistantText(context.turn));
+          assert.isTrue(
+            harness
+              .events()
+              .some(
+                (event) =>
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "system_notice" &&
+                  event.turnItem.message === "No context yet." &&
+                  event.turnItem.level === "info",
+              ),
+          );
+          const missing = yield* thread.turn("/list-dirs");
+          assert.equal(missing.terminal.status, "failed");
+          assert.include(missing.terminal.failure?.message ?? "", "/list-dirs is unavailable");
+          const invalid = yield* thread.turn("/research");
+          assert.equal(invalid.terminal.status, "failed");
+          assert.equal(invalid.terminal.failure?.message, "Usage: /research <topic>");
+          assert.isEmpty(copilot.session.history);
+          yield* harness.assertCanonicalInvariants();
+        }),
+      ),
+    );
+
+    it.effect("only invokes session commands sent alone by the user, after any steer", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const invoked: Array<string> = [];
+          const { copilot, thread } = yield* open({
+            onSend: (session, message) => {
+              if (message.prompt === "Work") session.readPrompt(message);
+              else session.reply(message, "ok");
+            },
+          });
+          copilot.commands = {
+            env: () => {
+              invoked.push("env");
+              return { kind: "text", text: "Environment" };
+            },
+            init: () => {
+              invoked.push("init");
+              return { kind: "text", text: "Suppressed" };
+            },
+            logout: () => {
+              invoked.push("logout");
+              return { kind: "completed" };
+            },
+          };
+          yield* thread.turn("Explain $env and /env");
+          yield* thread.turn("/env", { createdBy: "agent", creationSource: "mcp" });
+          yield* thread.turn("/env", { scheduledTaskId: ScheduledTaskId.make("daily") });
+          yield* thread.turn("/env", {
+            attachments: [
+              { type: "file", id: "doc", name: "doc.txt", mimeType: "text/plain", sizeBytes: 1 },
+            ],
+          });
+          yield* thread.turn("/logout");
+          const turn = yield* thread.startTurn("Work");
+          const declined = yield* Effect.flip(turn.steer("/env"));
+          assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+          const suppress = yield* Effect.flip(turn.steer("/init suppress"));
+          assert.equal(suppress._tag, "ProviderAdapterSteerDeclinedError");
+          yield* turn.interrupt();
+          assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+          assert.isEmpty(invoked);
+          const save = vi.spyOn(copilot.client, "saveSession");
+          yield* thread.turn("/env", {
+            onPromptOffer: Effect.sync(() => {
+              invoked.push("offered");
+            }),
+          });
+          assert.deepEqual(invoked, ["offered", "env"]);
+          assert.isEmpty(save.mock.calls);
+        }),
+      ),
+    );
+
     it.effect("sends a mentioned skill's instructions with the prompt", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -1394,11 +2111,19 @@ describe("CopilotAdapter", () => {
             },
           });
           yield* thread.turn("hello");
-          copilot.session.skills = { review: "REVIEW INSTRUCTIONS" };
-          yield* thread.turn("Please $review this");
+          copilot.commands = {
+            review: () => ({
+              kind: "agent-prompt",
+              prompt: "REVIEW INSTRUCTIONS",
+              displayPrompt: "/review",
+            }),
+          };
+          copilot.skills = { "tools:check": "CHECK INSTRUCTIONS" };
+          yield* thread.turn("Please $review $check this");
           yield* thread.turn("Pay $unknown nothing");
           assert.include(sent[1]?.prompt, "REVIEW INSTRUCTIONS");
-          assert.equal(sent[1]?.displayPrompt, "Please $review this");
+          assert.include(sent[1]?.prompt, "CHECK INSTRUCTIONS");
+          assert.equal(sent[1]?.displayPrompt, "Please $review $check this");
           assert.equal(sent[2]?.prompt, "Pay $unknown nothing");
         }),
       ),

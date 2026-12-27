@@ -87,7 +87,8 @@ export function getProviderSlashCommandsForSlashMenu(
   driver: ServerProvider["driver"],
   showSkillsInSlashMenu = true,
 ): ReadonlyArray<ServerProviderSlashCommand> {
-  if (showSkillsInSlashMenu && getProviderClient(driver)?.nativeCommandsShadowSkills) {
+  const precedence = getProviderClient(driver)?.nativeCommandsShadowSkills;
+  if (precedence === "always" || (precedence === "when-skills-visible" && showSkillsInSlashMenu)) {
     return slashCommands;
   }
 
