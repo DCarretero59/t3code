@@ -511,19 +511,102 @@ describe("CopilotAdapter", () => {
       ),
     );
 
-    it.effect("asks for the consent an MCP server wants and passes the answer on", () =>
+    it.effect.each([
+      { serverName: "t3-code", decision: "decline", expected: "reject" },
+      { serverName: "records", decision: "acceptForSession", expected: "approve-once" },
+    ] as const)(
+      "asks once for a program's change through $serverName",
+      ({ serverName, decision, expected }) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { thread, copilot } = yield* open({
+              runtimeMode: "auto",
+              onSend: (session, message) => session.readPrompt(message),
+            });
+            const turn = yield* thread.startTurn("Mark the sample");
+            const session = copilot.session;
+            const ask = session.options.permissions?.onRequest;
+            assert.isDefined(ask);
+            const request = {
+              kind: "mcp",
+              serverName,
+              toolName: "mark_sample",
+              toolTitle: "Mark the sample",
+              readOnly: false,
+            } as const;
+            const answer = Promise.resolve(
+              ask(request, {
+                sessionId: session.sessionId,
+                promptRequest: request,
+                programToolCallId: "program",
+                canAcceptAssistedApproval: true,
+              }),
+            );
+            const pending = yield* turn.awaitRequest();
+            yield* turn.respond({ requestId: pending.id, decision });
+            const result = yield* Effect.promise(() => answer);
+            assert.equal(result.kind === "attributed" && result.result.kind, expected);
+            session.idle();
+            yield* turn.awaitTerminal();
+          }),
+        ),
+    );
+
+    it.effect("keeps direct T3 calls and nested T3 reads under the server's own checks", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, thread } = yield* open({ runtimeMode: "approval-required" });
+          yield* thread.turn("Hello");
+          const { sessionId, options } = copilot.session;
+          const ask = options.permissions?.onRequest;
+          assert.isDefined(ask);
+          for (const readOnly of [false, true]) {
+            const request = {
+              kind: "mcp",
+              serverName: "t3-code",
+              toolName: "sample",
+              toolTitle: "Sample",
+              readOnly,
+            } as const;
+            const result = yield* Effect.promise(async () =>
+              ask(request, {
+                sessionId,
+                promptRequest: request,
+                ...(readOnly ? { programToolCallId: "program" } : {}),
+              }),
+            );
+            assert.deepEqual(result, { kind: "approve-once" });
+          }
+        }),
+      ),
+    );
+
+    it.effect.each([
+      { mode: "approval-required", nested: false },
+      { mode: "full-access", nested: true },
+    ] as const)("asks for MCP consent in $mode and passes the answer on", ({ mode, nested }) =>
       Effect.scoped(
         Effect.gen(function* () {
           let action: string | undefined;
           const { thread } = yield* open({
-            runtimeMode: "approval-required",
+            runtimeMode: mode,
             onSend: (session, message) => {
               session.readPrompt(message);
+              if (nested) {
+                session.emit("tool.execution_start", {
+                  toolCallId: "child",
+                  toolName: "records-mark_sample",
+                  mcpConfigServerName: "records",
+                  mcpServerName: "Sample server",
+                  programToolCallId: "program",
+                });
+              }
               const answer = session.options.interaction?.onElicitationRequest?.({
                 sessionId: session.sessionId,
                 requestId: "elicitation-1",
                 mode: "form",
-                message: "Delete the record?",
+                elicitationSource: "records",
+                message: "Mark the sample?",
                 requestedSchema: { type: "object", properties: {} },
               } as never);
               void Promise.resolve(answer).then((result) => {
@@ -532,11 +615,47 @@ describe("CopilotAdapter", () => {
               });
             },
           });
-          const turn = yield* thread.startTurn("Delete it");
+          const turn = yield* thread.startTurn("Mark it");
           const pending = yield* turn.awaitRequest();
           yield* turn.respond({ requestId: pending.id, decision: "decline" });
           yield* turn.awaitTerminal();
           assert.equal(action, "decline");
+        }),
+      ),
+    );
+
+    it.effect("a stopped program does not change direct MCP consent on the next turn", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, thread } = yield* open({
+            runtimeMode: "full-access",
+            onSend: (session, message) => {
+              session.readPrompt(message);
+              session.emit("tool.execution_start", {
+                toolCallId: "child",
+                toolName: "records-mark_sample",
+                mcpServerName: "records",
+                programToolCallId: "program",
+              });
+              session.idle(true);
+            },
+          });
+          yield* thread.turn("Start the program");
+          copilot.onSend = (session, message) => session.readPrompt(message);
+          const next = yield* thread.startTurn("Call directly");
+          const { options, sessionId } = copilot.session;
+          const answer = yield* Effect.promise(async () =>
+            options.interaction?.onElicitationRequest?.({
+              sessionId,
+              message: "Mark the sample?",
+              mode: "form",
+              elicitationSource: "records",
+              requestedSchema: { type: "object", properties: {} },
+            }),
+          );
+          assert.equal(answer?.action, "accept");
+          copilot.session.idle();
+          yield* next.awaitTerminal();
         }),
       ),
     );
@@ -750,15 +869,40 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect.each(["1.0.122", "1.0.123-1", "unknown"])(
+      "leaves programs off on CLI %s even with a saved preference",
+      (version) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread } = yield* open({ runtimeMode: "approval-required" });
+            copilot.trustsProject = true;
+            vi.spyOn(copilot.client, "version").mockResolvedValue(version);
+            for (const value of [undefined, true, false]) {
+              copilot.settings = { programmaticToolCalling: { value, default: false } };
+              const { terminal } = yield* thread.turn("Hello");
+              assert.equal(terminal.status, "completed");
+              assert.notProperty(copilot.session.options.tools, "programmaticToolCalling");
+              assert.deepEqual(copilot.session.options.tools?.excludedTools, [
+                "lsp",
+                "builtin:run_program",
+              ]);
+              assert.deepEqual(copilot.session.trustedExclusions, ["builtin:run_program"]);
+            }
+          }),
+        ),
+    );
+
     it.effect(
       "omits unsupported programmatic tool calling and preserves explicit settings on resume",
       () =>
         Effect.scoped(
           Effect.gen(function* () {
             const { copilot, thread } = yield* open({});
+            vi.spyOn(copilot.client, "version").mockResolvedValue("1.0.123");
             yield* thread.turn("Hello");
             const first = copilot.session;
             assert.notProperty(first.options.tools, "programmaticToolCalling");
+            assert.deepEqual(first.options.tools?.excludedTools, ["lsp"]);
 
             for (const value of [true, false, "false"]) {
               copilot.settings = { programmaticToolCalling: { value, default: false } };

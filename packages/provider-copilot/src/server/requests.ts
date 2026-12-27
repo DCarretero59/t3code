@@ -206,6 +206,9 @@ export function describeCopilotApproval(
 ): CopilotApproval {
   const { forSession, reason, ...approval } = describeRequest(invocation.promptRequest);
   const { assistedApprovalAssessment: review } = invocation;
+  const oneTime =
+    invocation.requiresHumanApproval === true ||
+    (invocation.programToolCallId !== undefined && request.kind === "mcp");
   return {
     ...approval,
     reason: [
@@ -216,8 +219,7 @@ export function describeCopilotApproval(
     ]
       .flatMap((line) => line?.trim() || [])
       .join("\n"),
-    // Company policy and leaving the sandbox are asked about every time.
-    ...(invocation.requiresHumanApproval === true ? {} : { forSession }),
+    ...(oneTime ? {} : { forSession }),
   };
 }
 

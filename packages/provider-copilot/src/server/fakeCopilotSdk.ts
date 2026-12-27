@@ -27,6 +27,7 @@ export class FakeCopilotSession {
   readonly history: Array<CopilotEvent>;
   readonly calls: Array<string> = [];
   readonly permissionModes: Array<string> = [];
+  trustedExclusions: ReadonlyArray<string> | undefined;
   tasks: ReadonlyArray<CopilotTask> = [];
   todos: ReadonlyArray<CopilotTodo> = [];
   skills: Readonly<Record<string, string>> = {};
@@ -136,7 +137,10 @@ export class FakeCopilotSession {
         return id === undefined || this.runtime.agents.includes(id);
       },
       trustsProject: async () => this.runtime.trustsProject,
-      allowProjectCommands: (servers) => call(`allowProjectCommands:${servers.join()}`),
+      allowProjectCommands: (servers, excludedTools) => {
+        this.trustedExclusions = excludedTools;
+        return call(`allowProjectCommands:${servers.join()}`);
+      },
       withholdAgentServers: () => call("withholdAgentServers"),
       todos: async () => this.todos,
       tasks: async () => this.tasks,
