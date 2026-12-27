@@ -29,7 +29,9 @@ jobs:
       desktop_launch: ${{ steps.detect.outputs.desktop_launch }}
       test: ${{ steps.detect.outputs.test }}
       test_packages: ${{ steps.detect.outputs.test_packages }}
-      split_test: ${{ steps.detect.outputs.split_test }}
+      test_clients: >-
+        ${{ github.repository != 'pingdotgg/t3code' && steps.detect.outputs.test != 'false' &&
+          (steps.detect.outputs.test_packages == '' || steps.detect.outputs.split_test == 'true') }}
       test_web: ${{ steps.detect.outputs.test_web }}
       test_server: ${{ steps.detect.outputs.test_server }}
       rust: ${{ steps.detect.outputs.rust }}
@@ -376,19 +378,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    name: ${{ matrix.suite == 'clients' && 'Test Mobile and Client Runtime' || 'Test' }}
+    name: Test
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: *linux_large
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: >-
-          ${{ fromJSON(github.repository != 'pingdotgg/t3code' &&
-            (needs.changes.outputs.test_packages == '' || needs.changes.outputs.split_test == 'true')
-            && '["other","clients"]' || '["packages"]') }}
-    steps:
+    env:
+      SUITE: ${{ needs.changes.outputs.test_clients == 'true' && 'other' || 'packages' }}
+    steps: &package_test_steps
       - name: Checkout
         env:
           SPARSE_PATTERNS: |
@@ -399,7 +396,7 @@ jobs:
 
       - uses: ./.github/actions/setup-apt-mirrors
         if: &test_desktop >-
-          matrix.suite != 'clients' &&
+          env.SUITE != 'clients' &&
           (needs.changes.outputs.test_packages == '' ||
           contains(needs.changes.outputs.test_packages, '@t3tools/desktop'))
 
@@ -429,7 +426,7 @@ jobs:
       - name: Setup Vite+
         uses: ./.github/actions/setup-ci-deps
         with:
-          save-pnpm-store: ${{ matrix.suite != 'clients' }}
+          save-pnpm-store: ${{ env.SUITE != 'clients' }}
           task-cache-read-token: ${{ secrets.T3_TASK_CACHE_READ_TOKEN }}
 
       # electron's install.js (run by ensure:electron) reads this cache before it
@@ -446,11 +443,11 @@ jobs:
         run: vp run --filter @t3tools/desktop ensure:electron
 
       - name: Test preview artifact validation
-        if: matrix.suite != 'clients'
+        if: env.SUITE != 'clients'
         run: python3 -B .github/scripts/stage-preview-bundle.test.py
 
       - name: Test release checks
-        if: matrix.suite != 'clients'
+        if: env.SUITE != 'clients'
         run: node --test .github/scripts/*.test.mjs .github/scripts/*.test.cjs
 
       - name: Finish installing browser secret helper build libraries
@@ -467,12 +464,11 @@ jobs:
         uses: ./.github/actions/fork-test-results
         with:
           mode: restore
-          suite: ${{ matrix.suite }}
+          suite: ${{ env.SUITE == 'clients' && 'clients' || 'packages' }}
 
       # `changes` lists the affected packages, or nothing when all of them are.
       - name: Test
         env:
-          SUITE: ${{ matrix.suite }}
           TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
         run: |
           set -o pipefail
@@ -497,14 +493,14 @@ jobs:
         uses: ./.github/actions/fork-test-results
         with:
           mode: save
-          suite: ${{ matrix.suite }}
+          suite: ${{ env.SUITE == 'clients' && 'clients' || 'packages' }}
 
       # `@t3tools/client-runtime#test` is remotely cached, so run the wire benchmark
       # uncached whenever client-runtime is in scope so `Check` always gets its artifact.
       # It also runs after a failed suite: a budget regression must still publish its numbers.
       - name: Measure client wire benchmark
         if: >-
-          !cancelled() && matrix.suite != 'other' &&
+          !cancelled() && env.SUITE != 'other' &&
           (needs.changes.outputs.test_packages == '' ||
           contains(needs.changes.outputs.test_packages, '@t3tools/client-runtime'))
         working-directory: packages/client-runtime
@@ -515,7 +511,7 @@ jobs:
 
       - name: Detect client wire benchmark report
         id: client_wire_benchmark
-        if: always() && matrix.suite != 'other'
+        if: always() && env.SUITE != 'other'
         run: |
           if test -f "${{ runner.temp }}/client-wire-benchmark.json"; then
             echo "present=true" >> "$GITHUB_OUTPUT"
@@ -540,6 +536,21 @@ jobs:
           path: ${{ runner.temp }}/client-wire-benchmark.json
           if-no-files-found: ignore
           retention-days: 30
+
+  # Separate job results keep Check from accepting a partial matrix when a
+  # runner never picks up one of the jobs.
+  test_clients:
+    permissions:
+      contents: read
+      id-token: write
+    name: Test Mobile and Client Runtime
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_clients == 'true' }}
+    runs-on: *linux_large
+    timeout-minutes: 10
+    env:
+      SUITE: clients
+    steps: *package_test_steps
 
   # The web suite is the largest outside the server. In the shared Test job it
   # started last and ran alone for about 40s after everything else finished.
@@ -994,6 +1005,7 @@ jobs:
         lint,
         build,
         test,
+        test_clients,
         test_web,
         test_server,
         rust,
@@ -1017,7 +1029,8 @@ jobs:
           # macOS lint.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
             | {build: ["build", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
-            | all(to_entries[];
+            | ($gates.test_clients != "true" or (has("test") and has("test_clients")))
+              and all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
                   and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
