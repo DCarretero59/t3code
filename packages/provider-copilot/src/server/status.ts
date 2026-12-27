@@ -139,9 +139,9 @@ const optional = <A>(operation: string, call: () => Promise<A>) =>
     Effect.orElseSucceed(() => undefined),
   );
 
-const signedInAuth = (
-  auth: Awaited<ReturnType<CopilotClientHandle["auth"]>>,
-): ServerProvider["auth"] => ({
+type CopilotAuth = Awaited<ReturnType<CopilotClientHandle["auth"]>>;
+
+const signedInAuth = (auth: CopilotAuth): ServerProvider["auth"] => ({
   status: "authenticated",
   // The GitHub CLI's login and an instance's own token are not Copilot's to sign out of.
   canLogout: auth.authType === "user",
@@ -151,8 +151,12 @@ const signedInAuth = (
 
 const NO_ACCESS = "This GitHub account cannot use GitHub Copilot.";
 
-const readAccount = Effect.fnUntraced(function* (client: CopilotClientHandle, cwd: string) {
-  const auth = yield* copilotCall("auth.status", () => client.auth());
+const readAccount = Effect.fnUntraced(function* (
+  client: CopilotClientHandle,
+  cwd: string,
+  auth: CopilotAuth,
+  onCatalogFailure: Effect.Effect<void>,
+) {
   const own = {
     auth,
     models: yield* copilotCall("models.own", () => client.ownModels()),
@@ -175,9 +179,15 @@ const readAccount = Effect.fnUntraced(function* (client: CopilotClientHandle, cw
   }
   const [models, autoTiers, quota, account, skills, agents] = yield* Effect.all(
     [
-      copilotCall("models.list", () => client.models()).pipe(Effect.result),
+      copilotCall("models.list", () => client.models()).pipe(
+        Effect.onError(() => onCatalogFailure),
+        Effect.result,
+      ),
       // Without its tiers Fusion would turn back into "Auto", so a failure fails the check.
-      copilotCall("models.autoTiers", () => client.autoTiers()).pipe(Effect.result),
+      copilotCall("models.autoTiers", () => client.autoTiers()).pipe(
+        Effect.onError(() => onCatalogFailure),
+        Effect.result,
+      ),
       optional("account.getQuota", () => client.quota()),
       optional("account.getCurrentAuth", () => client.account()),
       optional("skills.discover", () => client.skills(cwd)),
@@ -208,14 +218,29 @@ export const checkCopilotProvider = Effect.fn("checkCopilotProvider")(function* 
   cwd: string,
   compatibility: ProviderCompatibilityLookup,
 ) {
-  if (!settings.enabled) return { provider: yield* makePendingCopilotProvider(settings) };
+  if (!settings.enabled)
+    return {
+      provider: yield* makePendingCopilotProvider(settings),
+      identity: undefined,
+      models: undefined,
+      catalogFailed: false,
+    };
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const sdk = yield* CopilotSdk;
   let version: string | null = null;
+  let identity: CopilotAuth | undefined;
+  let catalogReadFailed = false;
+  const onCatalogFailure = Effect.sync(() => {
+    catalogReadFailed = true;
+  });
   const failed = (
     message: string,
     probe: Partial<Pick<ProviderProbeResult, "installed" | "auth">> = {},
+    catalogFailed = false,
   ) => ({
+    catalogFailed,
+    identity: probe.auth?.status === "unauthenticated" ? undefined : identity,
+    models: undefined,
     provider: snapshot(settings, checkedAt, {
       installed: true,
       version,
@@ -239,7 +264,9 @@ export const checkCopilotProvider = Effect.fn("checkCopilotProvider")(function* 
       version: found,
       advisory: yield* compatibility(COPILOT_PROVIDER, found),
     });
-    return broken === undefined ? { broken, ...(yield* readAccount(client, cwd)) } : { broken };
+    if (broken !== undefined) return { broken };
+    identity = yield* copilotCall("auth.status", () => client.auth());
+    return { broken, ...(yield* readAccount(client, cwd, identity, onCatalogFailure)) };
   }).pipe(
     Effect.scoped,
     Effect.timeoutOption(resolveProviderProbeTimeoutMs("copilot", PROBE_TIMEOUT_MS, environment)),
@@ -263,15 +290,20 @@ export const checkCopilotProvider = Effect.fn("checkCopilotProvider")(function* 
         installed: error.reason !== "not_installed",
         ...(signedOut ? { auth: { status: "unauthenticated" } } : {}),
       },
+      error.operation === "models.list" || error.operation === "models.autoTiers",
     );
   }
   if (Option.isNone(result.success)) {
-    return failed("GitHub Copilot CLI took too long to answer. Refresh its status to try again.");
+    return failed(
+      "GitHub Copilot CLI took too long to answer. Refresh its status to try again.",
+      {},
+      catalogReadFailed,
+    );
   }
   const found = result.success.value;
   if (found.broken !== undefined) return failed(found.broken);
   if (found.noAccess !== undefined) {
-    return failed(found.noAccess, { auth: signedInAuth(found.auth) });
+    return failed(found.noAccess, { auth: signedInAuth(found.auth) }, true);
   }
   const { auth, models, autoTiers, quota, account, skills, agents } = found;
   const plan = account?.plan;
@@ -293,6 +325,9 @@ export const checkCopilotProvider = Effect.fn("checkCopilotProvider")(function* 
     ...(usageLimits === undefined ? {} : { usageLimits }),
   };
   return {
+    identity: auth,
+    // Copilot includes saved provider/model entries even when it cannot list GitHub models.
+    catalogFailed: models.every(({ id }) => id.includes("/")),
     provider: snapshot(settings, checkedAt, probe, {
       models,
       autoTiers,

@@ -840,6 +840,7 @@ export interface CopilotAdapterOptions {
   readonly environment: NodeJS.ProcessEnv;
   /** The last catalog Copilot listed, which holds each model's context sizes. */
   readonly getModels?: () => ReadonlyArray<CopilotModel>;
+  readonly onGitHubChange?: (notify: () => void) => () => void;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
 }
 
@@ -872,8 +873,20 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
   const openSession = Effect.fn("CopilotAdapter.openSession")(
     function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {
       const scope = yield* Effect.scope;
+      const githubStale = yield* Deferred.make<void>();
       const failed = yield* Deferred.make<void>();
-      const releaseAfterFailure = Deferred.succeed(failed, undefined).pipe(Effect.asVoid);
+      let currentModel = copilotModel(input.modelSelection);
+      const { onGitHubChange } = options;
+      if (onGitHubChange) {
+        yield* Effect.acquireRelease(
+          Effect.sync(() => onGitHubChange(() => Deferred.doneUnsafe(githubStale, Effect.void))),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
+      }
+      const releaseAfterFailure = Effect.sync(() => {
+        Deferred.doneUnsafe(failed, Effect.void);
+        Deferred.doneUnsafe(githubStale, Effect.void);
+      });
       const releaseOnError = (error: unknown) =>
         needsFreshProcessForError(error) ? releaseAfterFailure : Effect.void;
       const runPromise = Effect.runPromiseWith(yield* Effect.context());
@@ -1784,6 +1797,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const from = copilotModel(modelSelection);
         if (reason === undefined || data.newModel === from) return;
         state.applied.model = "";
+        currentModel = data.newModel;
         yield* emit({
           type: "thread_model_selection.updated",
           driver: COPILOT_PROVIDER,
@@ -3068,6 +3082,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           );
         }
         state.session = session;
+        currentModel = copilotModel(selection);
         state.choseTier ||= copilotAutoTier(selection) !== undefined;
         state.configKey = configKey;
         state.changedElsewhere = false;
@@ -3131,6 +3146,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           );
           if (isAuto) state.choseTier = chosenTier !== undefined;
           state.applied.model = model;
+          currentModel = copilotModel(selection);
         }
         if (state.applied.permissionMode !== policy.runtimeMode) {
           state.applied.permissionMode = "";
@@ -3874,7 +3890,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
         idleRelease: {
-          requested: () => failed,
+          // A user-supplied provider/model needs no GitHub login. Remember a change for a switch back.
+          requested: (next) =>
+            (next ? copilotModel(next) : currentModel).includes("/") ? failed : githubStale,
           pinned: FiberSet.size(settlements).pipe(
             Effect.map((count) => {
               if (count > 0) return true;
