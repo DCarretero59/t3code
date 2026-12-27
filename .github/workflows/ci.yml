@@ -860,7 +860,7 @@ jobs:
     name: Mobile Native Static Analysis
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.mobile_native != 'false' }}
-    runs-on: ${{ github.repository == 'pingdotgg/t3code' && 'blacksmith-6vcpu-macos-27' || 'macos-latest' }}
+    runs-on: ${{ github.repository == 'pingdotgg/t3code' && 'blacksmith-6vcpu-macos-27' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       # The excluded paths hold no Swift or Kotlin that lint:mobile checks. Manifests and
@@ -907,6 +907,7 @@ jobs:
         run: |
           (
             set +e
+            if [[ "$RUNNER_OS" == Linux ]]; then export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"; fi
             brew bundle install --file apps/mobile/Brewfile
             echo "$?" > "$RUNNER_TEMP/brew-status"
           ) > "$RUNNER_TEMP/brew.log" 2>&1 < /dev/null &
@@ -926,6 +927,17 @@ jobs:
           cat "$RUNNER_TEMP/brew.log"
           test -s "$RUNNER_TEMP/brew-status" || { echo "::error::brew bundle install did not finish in 280s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/brew-status")"
+
+      - name: Add Linuxbrew to PATH
+        if: runner.os == 'Linux'
+        run: echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+
+      - name: Verify mobile linters on Linux
+        if: runner.os == 'Linux'
+        run: |
+          swiftlint version
+          ktlint --version
+          detekt --version
 
       - name: Lint mobile native sources
         run: vp run lint:mobile
