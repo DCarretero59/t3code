@@ -1618,6 +1618,150 @@ it.effect.each<{
   }),
 );
 
+it.effect.each(["idle", "opening", "background", "browser callback", "switching models"] as const)(
+  "a runtime requesting release while %s is replaced only once safe",
+  (phase) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const releaseWhenIdle = yield* Deferred.make<void>();
+      const working = yield* Ref.make(phase === "background");
+      const pinned = yield* Ref.make(phase === "browser callback");
+      const current = yield* Deferred.make<void>();
+      let touch = Effect.void;
+      const closed = yield* Queue.unbounded<string>();
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread-runtime-release");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+          ],
+        });
+        yield* (yield* ThreadViewers.ThreadViewers).view(threadId);
+        const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const original = yield* Effect.scoped(open);
+        if (phase === "opening") {
+          yield* Effect.gen(function* () {
+            assert.strictEqual(yield* open, original);
+            yield* Deferred.succeed(releaseWhenIdle, undefined);
+            yield* TestClock.adjust("1 second");
+            assert.isTrue(yield* manager.isLive(providerSessionId));
+          }).pipe(Effect.scoped);
+        } else {
+          yield* Deferred.succeed(releaseWhenIdle, undefined);
+        }
+        if (phase === "switching models") {
+          // A final activity update replaces the idle timer during the first release probe.
+          touch = Effect.sync(() => {
+            touch = Effect.void;
+          }).pipe(Effect.andThen(manager.get(providerSessionId)), Effect.orDie, Effect.asVoid);
+          assert.notStrictEqual(yield* open, original);
+        } else if (phase === "background" || phase === "browser callback") {
+          assert.strictEqual(yield* Effect.scoped(open), original);
+          yield* Ref.set(working, false);
+          yield* Ref.set(pinned, false);
+          assert.notStrictEqual(yield* open, original);
+        } else {
+          assert.equal(yield* Queue.take(closed), "close");
+          assert.isFalse(yield* manager.isLive(providerSessionId));
+        }
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            capabilities: ExclusiveCapabilities,
+            runtime: {
+              idleRelease: {
+                requested: (next) =>
+                  phase === "switching models" && !next ? current : releaseWhenIdle,
+                pinned: Ref.get(pinned),
+              },
+            },
+            hasPendingBackgroundWork: Effect.suspend(() => touch).pipe(
+              Effect.andThen(Ref.get(working)),
+            ),
+            backgroundTasksEndWithProcess: true,
+            unloads: closed,
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect.each([
+  { work: "reply", trigger: "idle" },
+  { work: "task read", trigger: "idle" },
+  { work: "reply", trigger: "open" },
+  { work: "task read", trigger: "open" },
+])(
+  "a $work arriving during the $trigger port scan delays release until it settles",
+  ({ work, trigger }) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const stale = yield* Deferred.make<void>();
+      const current = yield* Deferred.make<void>();
+      const scanning = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const active = yield* Ref.make(false);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread-release-scan");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+          ],
+        });
+        const open = Effect.scoped(
+          manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy }),
+        );
+        const original = yield* open;
+        yield* Deferred.succeed(stale, undefined);
+        const opening = trigger === "open" ? yield* Effect.forkChild(open) : undefined;
+        yield* Deferred.await(scanning);
+        yield* Ref.set(active, true);
+        yield* Deferred.succeed(resume, undefined);
+        if (opening) assert.strictEqual(yield* Fiber.join(opening), original);
+        yield* TestClock.adjust("1 second");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        yield* Ref.set(active, false);
+        yield* TestClock.adjust("1 minute");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            capabilities: ExclusiveCapabilities,
+            idleTimeoutMs: 60_000,
+            runtime: {
+              idleRelease: {
+                requested: (next) => (trigger === "open" && !next ? current : stale),
+                pinned: work === "task read" ? Ref.get(active) : Effect.succeed(false),
+              },
+            },
+            hasPendingBackgroundWork: work === "reply" ? Ref.get(active) : Effect.succeed(false),
+            portDiscoveryLayer: PortScanner.layerTestWith({
+              hasAgentServerForThreads: () =>
+                Deferred.succeed(scanning, undefined).pipe(
+                  Effect.andThen(Deferred.await(resume)),
+                  Effect.as(false),
+                ),
+            }),
+          }),
+        ),
+      );
+    }),
+);
+
 it.effect(
   "a replaced program reopens a shared session unless another thread is starting on it",
   () =>

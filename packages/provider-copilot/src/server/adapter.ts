@@ -36,11 +36,13 @@ import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { serializeCodeBlockToMarkdown } from "@t3tools/shared/markdownClipboard";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -48,6 +50,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -125,7 +128,8 @@ const LIVENESS_INTERVAL = "4 seconds";
 // An error usually ends the turn, but Copilot retries some and keeps working.
 const ERROR_SETTLE_DELAY = "5 seconds";
 const COMPANY_RULES_TIMEOUT = "3 seconds";
-const COMMAND_SETTLE_DELAY = "2 seconds";
+const TASK_LIST_PIN_MS = 30_000;
+const BACKGROUND_SETTLE_DELAY = "2 seconds";
 const STEER_SETTLE_DELAY = "10 seconds";
 const MAX_HELD_NOTICES = 10;
 
@@ -216,6 +220,7 @@ type RuntimeInput =
     }
   | {
       readonly type: "compacted";
+      readonly release?: boolean;
       readonly state: ThreadState;
       readonly turn: ActiveTurn;
       readonly failure?: OrchestrationV2ProviderFailure;
@@ -259,6 +264,7 @@ interface ActiveTurn {
   compaction: { readonly id: string; readonly startedAt: DateTime.Utc } | undefined;
   hasSubagents: boolean;
   failure: OrchestrationV2ProviderFailure | undefined;
+  releaseOnFailure?: OrchestrationV2ProviderFailure;
   rateLimited: boolean;
   /** A request Copilot is sending again, until the model answers. */
   retry: ModelRetry | undefined;
@@ -289,6 +295,7 @@ interface ShellStop {
 }
 
 interface TaskRead {
+  readonly pinUntil: number;
   readonly endedShells: Set<string>;
 }
 
@@ -447,6 +454,65 @@ const refusesSandbox = ({ cause }: CopilotSdkError) =>
     `${errorText(cause)} ${JSON.stringify(typeof cause === "object" && cause !== null && "data" in cause ? cause.data : "")}`,
   );
 
+const MISSING_AUTH = "Session was not created with authentication info or custom provider";
+
+const RequestError = Schema.Struct({
+  statusCode: Schema.optional(Schema.NullOr(Schema.Number)),
+  errorType: Schema.optional(Schema.NullOr(Schema.String)),
+  errorCode: Schema.optional(Schema.NullOr(Schema.String)),
+  providerErrorCode: Schema.optional(Schema.NullOr(Schema.String)),
+  message: Schema.optional(Schema.NullOr(Schema.String)),
+});
+const decodeRequestError = Schema.decodeUnknownOption(RequestError);
+
+function needsFreshProcess(data: typeof RequestError.Type) {
+  if (data.errorType === "authentication" || data.errorCode === "no_account") return true;
+  if (data.statusCode === 503 || data.statusCode === 401) return true;
+  if (
+    [data.errorCode, data.providerErrorCode].some(
+      (code) =>
+        code === "model_not_found" ||
+        code === "model_unavailable" ||
+        code === "model_not_supported",
+    )
+  )
+    return true;
+  if (data.errorType != null && data.errorType !== "query") return false;
+  const message = data.message ?? "";
+  return (
+    /\bHTTP(?: status)?[ :]+(?:503|401)\b/iu.test(message) ||
+    /\b(?:no such model|model(?: ["'][^"'\n]+["']| [^\s]+)? (?:is )?(?:not available|no longer available|unavailable|not found|not supported))\b/iu.test(
+      message,
+    ) ||
+    /\b(?:no models? (?:is |are )?available|auto(?:-mode)? (?:is )?(?:not available|unavailable))\b/iu.test(
+      message,
+    ) ||
+    /\bmodel catalog authentication is unavailable\b/iu.test(message) ||
+    message.includes(MISSING_AUTH)
+  );
+}
+
+function needsFreshProcessForError(error: unknown) {
+  if (!isCopilotSdkError(error)) return false;
+  const { cause } =
+    (error.reason === "init_suppress_save" || error.reason === "init_suppress_unconfirmed") &&
+    isCopilotSdkError(error.cause)
+      ? error.cause
+      : error;
+  const data =
+    typeof cause === "object" && cause !== null && "data" in cause
+      ? Option.getOrUndefined(decodeRequestError(cause.data))
+      : undefined;
+  return (
+    error.reason === "not_signed_in" ||
+    (error.operation === "model.switch" &&
+      /^(?:Request session\.model\.switchTo failed with message: )?Unknown model\.?$/iu.test(
+        errorText(cause).trim(),
+      )) ||
+    needsFreshProcess({ ...data, message: [errorText(cause), data?.message].join(" ") })
+  );
+}
+
 function turnFailure(
   data: CopilotEventOf<"session.error">["data"],
   now: DateTime.Utc,
@@ -454,8 +520,7 @@ function turnFailure(
   // Copilot reports a missing login as a generic model resolution error on the first prompt.
   if (
     data.errorCode === "no_account" ||
-    (data.errorType === "query" &&
-      data.message.includes("Session was not created with authentication info or custom provider"))
+    (data.errorType === "query" && data.message.includes(MISSING_AUTH))
   ) {
     return makeProviderFailure({
       class: "permission_error",
@@ -617,8 +682,9 @@ function sessionCommand(
   )?.name;
 }
 
-const failedCommand = (message: string) => ({
+const failedCommand = (message: string, error?: CopilotSdkError) => ({
   kind: "failed" as const,
+  release: needsFreshProcessForError(error),
   failure: makeProviderFailure({ class: "provider_error", message }),
 });
 
@@ -640,7 +706,7 @@ const expandCommands = Effect.fnUntraced(function* (
   if (Result.isFailure(listed)) {
     const explicit = command?.[1]?.toLowerCase();
     return local !== undefined || COPILOT_PROMPT_COMMANDS.some(({ name }) => name === explicit)
-      ? failedCommand(listed.failure.message)
+      ? failedCommand(listed.failure.message, listed.failure)
       : undefined;
   }
   const commands = listed.success;
@@ -667,7 +733,7 @@ const expandCommands = Effect.fnUntraced(function* (
       const detail = /^Request session\.commands\.invoke failed with message: ([\s\S]+)$/u.exec(
         errorText(response.failure.cause),
       );
-      return failedCommand(detail?.[1] ?? response.failure.message);
+      return failedCommand(detail?.[1] ?? response.failure.message, response.failure);
     }
     const result = response.success;
     switch (result.kind) {
@@ -774,6 +840,7 @@ export interface CopilotAdapterOptions {
   readonly environment: NodeJS.ProcessEnv;
   /** The last catalog Copilot listed, which holds each model's context sizes. */
   readonly getModels?: () => ReadonlyArray<CopilotModel>;
+  readonly onGitHubChange?: (notify: () => void) => () => void;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
 }
 
@@ -806,6 +873,22 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
   const openSession = Effect.fn("CopilotAdapter.openSession")(
     function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {
       const scope = yield* Effect.scope;
+      const githubStale = yield* Deferred.make<void>();
+      const failed = yield* Deferred.make<void>();
+      let currentModel = copilotModel(input.modelSelection);
+      const { onGitHubChange } = options;
+      if (onGitHubChange) {
+        yield* Effect.acquireRelease(
+          Effect.sync(() => onGitHubChange(() => Deferred.doneUnsafe(githubStale, Effect.void))),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
+      }
+      const releaseAfterFailure = Effect.sync(() => {
+        Deferred.doneUnsafe(failed, Effect.void);
+        Deferred.doneUnsafe(githubStale, Effect.void);
+      });
+      const releaseOnError = (error: unknown) =>
+        needsFreshProcessForError(error) ? releaseAfterFailure : Effect.void;
       const runPromise = Effect.runPromiseWith(yield* Effect.context());
       const createdAt = yield* DateTime.now;
       const cwd = input.runtimePolicy.cwd ?? process.cwd();
@@ -852,6 +935,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         Queue.offer(events, event).pipe(Effect.asVoid);
       const projection = makeCopilotProjection({ idAllocator, emit });
       const threads = new Map<string, ThreadState>();
+      const clock = yield* Clock.Clock;
+      const settlements = yield* FiberSet.make<void>();
       const pendingRequests = new Map<string, PendingRequest>();
       const inputs = yield* Queue.unbounded<RuntimeInput>();
       // Held while an input is handled or a turn changes, so their events never interleave.
@@ -1082,12 +1167,20 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             ).pipe(Effect.forkIn(scope), Effect.asVoid);
       };
 
+      // Copilot can start a reply just after reporting a background task's completion.
+      const holdForBackgroundReply = FiberSet.run(settlements)(
+        Effect.sleep(BACKGROUND_SETTLE_DELAY),
+      );
+
       const finishAgent = Effect.fnUntraced(function* (
         state: ThreadState,
         agent: CopilotSubagent,
         status: "completed" | "cancelled" | "interrupted" | "failed",
         failure?: string,
       ) {
+        if (agent.background && (status === "completed" || status === "failed")) {
+          yield* holdForBackgroundReply;
+        }
         state.agents.delete(agent.agentId);
         state.finishedAgents.set(agent.agentId, agent);
         yield* cancelRequests((pending) => pending.agent === agent);
@@ -1144,6 +1237,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         failure?: OrchestrationV2ProviderFailure,
       ) {
         if (state.turn !== turn) return;
+        if (status === "failed" && failure !== undefined && failure === turn.releaseOnFailure) {
+          yield* releaseAfterFailure;
+        }
         yield* cancelTurnRequests(turn);
         // Background agents outlive a failed answer, but not the Copilot process.
         const keepsAgents = !lost && (turn.preserveBackgroundAgents || status === "failed");
@@ -1332,6 +1428,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           if (state.wake && !state.wake.endedShells.has(id)) state.wake.endedShells.set(id, end);
           yield* projection.settleBackgroundCommand(id, end);
         }
+        if (!end.interrupted && state.shells.has(id) && state.retired === null) {
+          yield* holdForBackgroundReply;
+        }
         if (state.shells.delete(id)) yield* publishThread(state);
       });
 
@@ -1347,18 +1446,25 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
 
       const readTasks = (state: ThreadState) => {
         const { session } = state;
-        const read: TaskRead = { endedShells: new Set() };
+        if (session === null) return Effect.void;
+        const read: TaskRead = {
+          pinUntil: clock.currentTimeMillisUnsafe() + TASK_LIST_PIN_MS,
+          endedShells: new Set(),
+        };
         state.pendingTaskRead = read;
-        return session === null
-          ? Effect.void
-          : copilotCall("tasks.list", () => session.tasks()).pipe(
-              Effect.flatMap((tasks) =>
-                Queue.offer(inputs, { type: "tasks", state, session, read, tasks }),
-              ),
-              Effect.ignore({ log: true }),
-              Effect.forkIn(scope),
-              Effect.asVoid,
-            );
+        return copilotCall("tasks.list", () => session.tasks()).pipe(
+          Effect.flatMap((tasks) =>
+            Queue.offer(inputs, { type: "tasks", state, session, read, tasks }),
+          ),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (state.pendingTaskRead === read) state.pendingTaskRead = null;
+            }),
+          ),
+          Effect.ignore({ log: true }),
+          Effect.forkIn(scope),
+          Effect.asVoid,
+        );
       };
 
       const readTodos = (state: ThreadState, turn: ActiveTurn) => {
@@ -1495,10 +1601,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         function* (state: ThreadState, id: string, interrupted: boolean) {
           const stopping = state.stoppingShells.get(id);
           if (stopping && Exit.isSuccess(yield* Deferred.await(stopping.done))) return;
-          yield* Effect.sleep(COMMAND_SETTLE_DELAY);
+          yield* Effect.sleep(BACKGROUND_SETTLE_DELAY);
           yield* permit.withPermit(projection.settleBackgroundCommand(id, { interrupted }));
         },
-        Effect.forkIn(scope),
+        FiberSet.run(settlements),
         Effect.asVoid,
       );
 
@@ -1691,6 +1797,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const from = copilotModel(modelSelection);
         if (reason === undefined || data.newModel === from) return;
         state.applied.model = "";
+        currentModel = data.newModel;
         yield* emit({
           type: "thread_model_selection.updated",
           driver: COPILOT_PROVIDER,
@@ -1800,6 +1907,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           case "session.error": {
             const failure = turnFailure(event.data, yield* DateTime.now);
             turn.failure = failure;
+            if (needsFreshProcess(event.data)) turn.releaseOnFailure = failure;
             turn.rateLimited = event.data.errorType === "rate_limit";
             return yield* settleTurnAfter(
               state,
@@ -1964,6 +2072,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         if (status === "pending") return;
         const threadId = state.appThreadId;
         const failed = status === "failed" || status === "needs-auth";
+        if (!failed && state.session !== null) mcpSignIn.clear(state.session, server);
         const gateway = failed
           ? (yield* mcpSessions.read(threadId))?.gatewaySignInRequired
           : undefined;
@@ -2098,6 +2207,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           state.wake = null;
           yield* interruptCommands(state);
           state.shells.clear();
+          state.pendingTaskRead = null;
           if (state.turn !== null) yield* finalizeTurn(state, state.turn, "failed", failure);
           yield* settleAgents(state, "interrupted");
         }
@@ -2280,6 +2390,14 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             return yield* settleTurn(state, turn);
           }
           case "compacted":
+            if (
+              next.failure !== undefined &&
+              (next.release ||
+                (next.turn.failure !== undefined &&
+                  next.turn.failure === next.turn.releaseOnFailure))
+            ) {
+              next.turn.releaseOnFailure = next.failure;
+            }
             next.turn.failure = next.failure;
             return yield* settleTurn(next.state, next.turn);
           case "lost":
@@ -2358,6 +2476,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           if (
             state.sessionKey === sessionKey &&
             (next.type === "request" ||
+              (nativeTurn(state) === null &&
+                state.wake === null &&
+                next.event.agentId === undefined &&
+                WORK_EVENTS.has(next.event.type)) ||
               next.event.type === "subagent.started" ||
               next.event.type === "subagent.completed" ||
               next.event.type === "subagent.failed" ||
@@ -2385,7 +2507,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           },
         ) =>
           new Promise<Answer>((resolve) => {
-            if (state.sessionKey !== sessionKey) return resolve(cancelled);
+            if (lost || state.sessionKey !== sessionKey) return resolve(cancelled);
             requestCount += 1;
             push({
               type: "request",
@@ -2454,6 +2576,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             streaming: true,
             includeSubAgentStreamingEvents: true,
             onEvent: (event) => {
+              if (lost) return;
               if (state.sessionKey !== sessionKey) {
                 if (
                   state.retired?.key === sessionKey &&
@@ -2511,7 +2634,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             mode: copilotPermissionMode(state.policy.runtimeMode),
             ...(config.user.sandbox === undefined ? {} : { sandbox: config.user.sandbox }),
             onRequest: async (request, invocation) => {
-              if (state.sessionKey !== sessionKey) return { kind: "user-not-available" };
+              if (lost || state.sessionKey !== sessionKey) return { kind: "user-not-available" };
               const { toolCallId } = request;
               const programChange =
                 invocation.programToolCallId !== undefined &&
@@ -2597,6 +2720,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             onElicitationRequest: async (
               request: CopilotElicitation,
             ): Promise<CopilotElicitationResult> => {
+              if (lost || state.sessionKey !== sessionKey) return { action: "cancel" };
               const fromProgram = programCalls
                 .values()
                 .some(
@@ -2607,7 +2731,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
               const own = await runPromise(
                 mcpSessions.findApprovalRequest(state.appThreadId, request.message),
               );
-              if (state.sessionKey !== sessionKey) return { action: "cancel" };
+              if (lost || state.sessionKey !== sessionKey) return { action: "cancel" };
               const { url } = request;
               const form =
                 request.mode === "url"
@@ -2658,7 +2782,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                     },
                   }),
                 );
-                if (own !== undefined && state.sessionKey === sessionKey) {
+                if (own !== undefined && !lost && state.sessionKey === sessionKey) {
                   await runPromise(
                     mcpSessions.answerApprovalRequests(
                       state.appThreadId,
@@ -2699,7 +2823,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             ...(config.user.continueOnAutoMode
               ? {
                   onAutoModeSwitchRequest: () =>
-                    state.sessionKey === sessionKey ? ("yes" as const) : ("no" as const),
+                    !lost && state.sessionKey === sessionKey ? ("yes" as const) : ("no" as const),
                 }
               : {}),
             onExitPlanModeRequest: (request) =>
@@ -2870,6 +2994,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             state.persistence = "saved";
           }
           const previous = state.session;
+          state.sessionKey = Symbol("disconnected");
+          state.pendingTaskRead = null;
           state.session = null;
           yield* copilotCall("disconnect", () => previous.disconnect()).pipe(
             Effect.ignore({ log: true }),
@@ -2933,6 +3059,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             (error) => config.user.sandbox !== undefined && refusesSandbox(error),
             () => openNative({ ...config.user, sandbox: undefined }),
           ),
+          Effect.tapError(releaseOnError),
           Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))),
         );
         state.rules = config.user.rules;
@@ -2955,6 +3082,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           );
         }
         state.session = session;
+        currentModel = copilotModel(selection);
         state.choseTier ||= copilotAutoTier(selection) !== undefined;
         state.configKey = configKey;
         state.changedElsewhere = false;
@@ -3005,9 +3133,20 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
               ...inference,
               ...(isAuto && !keepsTier ? { autoTier } : {}),
             }),
+          ).pipe(
+            Effect.mapError((error) => {
+              const { operation, reason, cause } = error;
+              return isAuto &&
+                operation === "model.switch" &&
+                reason === "request_failed" &&
+                errorText(cause).includes(MISSING_AUTH)
+                ? new CopilotSdkError({ operation, reason: "not_signed_in", cause })
+                : error;
+            }),
           );
           if (isAuto) state.choseTier = chosenTier !== undefined;
           state.applied.model = model;
+          currentModel = copilotModel(selection);
         }
         if (state.applied.permissionMode !== policy.runtimeMode) {
           state.applied.permissionMode = "";
@@ -3510,6 +3649,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         if (prompt !== undefined && prompt.kind !== "send") {
           if (prompt.kind === "failed") {
             turn.failure = prompt.failure;
+            if (prompt.release) turn.releaseOnFailure = prompt.failure;
           } else if (prompt.kind === "text") {
             const text = NodeUtil.stripVTControlCharacters(prompt.text).trimEnd();
             yield* projection.completeText(
@@ -3549,7 +3689,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             session.compact(instructions || undefined),
           ).pipe(
             Effect.match({
-              onFailure: (cause) => ({ failure: callFailure(cause) }),
+              onFailure: (cause) => ({
+                failure: callFailure(cause),
+                release: needsFreshProcessForError(cause),
+              }),
               onSuccess: (success) =>
                 success
                   ? {}
@@ -3575,9 +3718,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       const startTurn = (compacting: boolean) =>
         Effect.fn("CopilotAdapter.startTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterTurnInput) {
-            yield* permit
-              .withPermit(beginTurn(turnInput, compacting))
-              .pipe(Effect.tapError(() => reportIfLost));
+            yield* permit.withPermit(beginTurn(turnInput, compacting)).pipe(
+              Effect.tapError(releaseOnError),
+              Effect.tapError(() => reportIfLost),
+            );
           },
           (effect, turnInput) =>
             effect.pipe(
@@ -3724,6 +3868,20 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         return yield* result;
       });
 
+      const mcpSignIn = makeMcpSignIn((providerThread) =>
+        Effect.gen(function* () {
+          const state = yield* registerExisting(providerThread);
+          return (
+            state.session ??
+            (yield* permit.withPermit(load(state, input.modelSelection, state.policy)))
+          );
+        }).pipe(
+          Effect.mapError((cause) =>
+            protocolError("GitHub Copilot could not open this conversation", { cause }),
+          ),
+        ),
+      );
+
       const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
         instanceId: options.instanceId,
         driver: COPILOT_PROVIDER,
@@ -3731,6 +3889,24 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         providerSession,
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
+        idleRelease: {
+          // A user-supplied provider/model needs no GitHub login. Remember a change for a switch back.
+          requested: (next) =>
+            (next ? copilotModel(next) : currentModel).includes("/") ? failed : githubStale,
+          pinned: FiberSet.size(settlements).pipe(
+            Effect.map((count) => {
+              if (count > 0) return true;
+              const now = clock.currentTimeMillisUnsafe();
+              return [...threads.values()].some(
+                (state) =>
+                  state.queued.size > 0 ||
+                  state.stoppingShells.size > 0 ||
+                  (state.pendingTaskRead !== null && state.pendingTaskRead.pinUntil > now) ||
+                  (state.session !== null && mcpSignIn.isPending(state.session, now)),
+              );
+            }),
+          ),
+        },
         reportsSteerAcceptance: true,
         commandForContinuation: (message) => {
           const command = SLASH_COMMAND.exec(message.text);
@@ -3746,7 +3922,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           selection.instanceId === options.instanceId
             ? copilotContextWindow(selection, options.getModels?.() ?? [])
             : undefined,
-        hasPendingBackgroundWork: Effect.sync(() => [...threads.values()].some(isBusy)),
+        hasPendingBackgroundWork: Effect.sync(
+          () => pendingRequests.size > 0 || [...threads.values()].some(isBusy),
+        ),
         hasPendingBackgroundWorkForThread: (providerThread, probe) =>
           Effect.sync(() => {
             const state = stateFor(providerThread);
@@ -3903,6 +4081,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                     clientTurnId: messageId,
                   }),
                 ).pipe(
+                  Effect.tapError(releaseOnError),
                   Effect.map((id) => turn.sent.set(id, messageId)),
                   Effect.onError(() => Effect.sync(() => turn.unreadSteers.delete(messageId))),
                 );
@@ -4145,19 +4324,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
               ),
             ),
         ),
-        mcpSignIn: makeMcpSignIn((providerThread) =>
-          Effect.gen(function* () {
-            const state = yield* registerExisting(providerThread);
-            return (
-              state.session ??
-              (yield* permit.withPermit(load(state, input.modelSelection, state.policy)))
-            );
-          }).pipe(
-            Effect.mapError((cause) =>
-              protocolError("GitHub Copilot could not open this conversation", { cause }),
-            ),
-          ),
-        ),
+        mcpSignIn,
         rollbackThread: Effect.fn("CopilotAdapter.rollbackThread")(
           function* (rollback: ProviderAdapter.ProviderAdapterRollbackThreadInput) {
             return yield* permit.withPermit(
