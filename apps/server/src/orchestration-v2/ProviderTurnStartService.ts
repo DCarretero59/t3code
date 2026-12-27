@@ -1110,6 +1110,80 @@ export const layer: Layer.Layer<
       );
     });
 
+    const continuedCommand = Effect.fn("ProviderTurnStartService.continuedCommand")(function* (
+      projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "runs" | "messages" | "attempts" | "turnItems"
+      >,
+      run: OrchestrationV2Run,
+      attempt: OrchestrationV2RunAttempt,
+      identify: ProviderAdapter.ProviderAdapterSessionRuntime["commandForContinuation"],
+    ) {
+      if (!identify) return undefined;
+      const parent = (source: OrchestrationV2Run) =>
+        source.manualContinuationOfRunId ??
+        source.restartContinuationOfRunId ??
+        source.usageLimitContinuationOfRunId;
+      if (parent(run) === undefined && attempt.reason !== "steering_restart") return undefined;
+
+      const runs = new Map(projection.runs.map((source) => [source.id, source]));
+      const attempts = Map.groupBy(projection.attempts, (entry) => entry.runId);
+      const commands = Map.groupBy(
+        projection.messages.filter(isSlashCommandMessage),
+        (message) => message.runId,
+      );
+      let source = run;
+      while (true) {
+        if (source.providerInstanceId !== attempt.providerInstanceId) return undefined;
+        const { id, userMessageId, rootNodeId } = source;
+        const candidates = commands.get(id) ?? [];
+        const current = candidates.find((message) => message.id === userMessageId);
+        const command = current && identify(current);
+        if (command !== undefined) return command;
+
+        // A switch starts a different provider's command scope, even if we later return.
+        const prior = attempts.get(id) ?? [];
+        const switched = prior.findLastIndex(
+          (entry) => entry.providerInstanceId !== attempt.providerInstanceId,
+        );
+        if (candidates.some((message) => message.nodeId !== rootNodeId)) {
+          // A steering restart replaces userMessageId. Only the first prompt on each
+          // replaced node opened an attempt. Later prompts were accepted as steers.
+          const prompts =
+            id === run.id
+              ? projection.turnItems
+              : (yield* projectionStore.getThreadRecords(run.threadId, ["turnItems"], {
+                  turnItemRunIds: [id],
+                  turnItemTypes: ["user_message"],
+                })).turnItems;
+          const byNode = Map.groupBy(
+            prompts.filter((item) => item.type === "user_message"),
+            (item) => item.nodeId,
+          );
+          const byId = new Map(candidates.map((message) => [message.id, message]));
+          for (const previous of prior.slice(switched + 1).reverse()) {
+            if (previous.rootNodeId === rootNodeId) continue;
+            const first = byNode.get(previous.rootNodeId)?.[0];
+            if (
+              !first ||
+              (previous.reason !== "steering_restart" &&
+                first.inputIntent !== "turn_start" &&
+                first.inputIntent !== "queued_turn")
+            )
+              continue;
+            const opening = byId.get(first.messageId);
+            const earlier = opening && identify(opening);
+            if (earlier !== undefined) return earlier;
+          }
+        }
+        if (switched !== -1) return undefined;
+        const parentId = parent(source);
+        const previous = parentId === undefined ? undefined : runs.get(parentId);
+        if (!previous || previous.ordinal >= source.ordinal) return undefined;
+        source = previous;
+      }
+    });
+
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
       input: {
         readonly threadId: ThreadId;
@@ -3313,6 +3387,12 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const command = yield* continuedCommand(
+        projection,
+        run,
+        attempt,
+        session.commandForContinuation,
+      );
       const { rollbackKeptBackgroundWork: _superseded, ...currentProviderThread } =
         loadedProviderThread;
       const runningProviderThread: OrchestrationV2ProviderThread = {
@@ -3964,6 +4044,7 @@ export const layer: Layer.Layer<
           subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
         ),
         providerTurnOrdinal: nextProviderTurnOrdinal(projection, providerThread.id, attempt.id),
+        continuedCommand: command,
         resume: manualResume && unsentResumeMessage === undefined,
         nativeThreadHasTurns:
           acceptedAttempts.some(

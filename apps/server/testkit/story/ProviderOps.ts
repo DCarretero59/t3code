@@ -41,6 +41,7 @@ interface ResumeThreadCallView extends CallViewBase {
 }
 
 interface ResumeTurnCallView extends CallViewBase {
+  readonly continuedCommand: string | undefined;
   readonly providerThreadId: ProviderThreadId;
 }
 
@@ -48,6 +49,7 @@ export interface StartTurnCallView extends CallViewBase {
   readonly createdBy: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
   readonly creationSource: ProviderAdapter.ProviderAdapterTurnMessage["creationSource"];
   readonly scheduledTaskId: ProviderAdapter.ProviderAdapterTurnMessage["scheduledTaskId"];
+  readonly continuedCommand: string | undefined;
   readonly runId: RunId;
   readonly messageId: MessageId;
   readonly text: string;

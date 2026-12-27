@@ -267,6 +267,11 @@ export const COPILOT_SESSION_COMMANDS = [
     description: "Search Copilot sessions or summarize your work",
     input: { hint: "Subcommand such as search or standup" },
   },
+  {
+    name: "plan",
+    description: "Plan a task for this turn",
+    input: { hint: "Task" },
+  },
 ] as const;
 
 export const COPILOT_BUILTIN_COMMANDS = [...COPILOT_PROMPT_COMMANDS, ...COPILOT_SESSION_COMMANDS];
