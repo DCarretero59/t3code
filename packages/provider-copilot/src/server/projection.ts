@@ -398,8 +398,10 @@ export function makeCopilotProjection(options: {
   const appendBackgroundOutput = Effect.fnUntraced(function* (toolCallId: string, chunk: string) {
     for (const { lane, tool } of backgroundCommands.values()) {
       if (tool.start.toolCallId !== toolCallId) continue;
-      return yield* appendOutput(lane, tool, chunk);
+      yield* appendOutput(lane, tool, chunk);
+      return true;
     }
+    return false;
   });
 
   const settleBackgroundCommand = Effect.fnUntraced(function* (
@@ -430,7 +432,7 @@ export function makeCopilotProjection(options: {
   const appendToolOutput = (lane: CopilotLane, toolCallId: string, chunk: string) => {
     const tool = lane.tools.get(toolCallId);
     return tool === undefined
-      ? appendBackgroundOutput(toolCallId, chunk)
+      ? Effect.asVoid(appendBackgroundOutput(toolCallId, chunk))
       : appendOutput(lane, tool, chunk);
   };
 
@@ -825,6 +827,7 @@ export function makeCopilotProjection(options: {
     appendToolOutput,
     appendBackgroundOutput,
     backgroundCommandItem,
+    backgroundCommandStart: (shell: string) => backgroundCommands.get(shell)?.tool.start,
     settleBackgroundCommand,
     settleLane,
     emitNode,

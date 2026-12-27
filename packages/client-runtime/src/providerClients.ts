@@ -68,7 +68,7 @@ export const providerClients = makeProviderClientRegistry([
     modelFamilies: ["Gemini "],
     acpRegistryAgentIds: ["antigravity-acp"],
     settingsSchema: AntigravitySettings,
-    nativeCommandsShadowSkills: true,
+    nativeCommandsShadowSkills: "when-skills-visible",
   },
   kiroClient,
   museClient,

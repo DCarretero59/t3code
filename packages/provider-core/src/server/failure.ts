@@ -163,6 +163,14 @@ function curatedCauseMessages(cause: unknown): {
             category: categoryMessage(),
             code: ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE,
           };
+        case "CopilotSdkError":
+          return {
+            known: stringField(cause, "message"),
+            category: categoryMessage(),
+            ...("reason" in cause && cause.reason === "session_busy"
+              ? { code: ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE }
+              : {}),
+          };
         case "AcpModelSelectionError":
         case "ClaudeAppendSystemPromptFileError":
         case "ClaudeAppendSystemPromptMissingValueError":
@@ -173,7 +181,6 @@ function curatedCauseMessages(cause: unknown): {
         case "ClaudeConversationNotFoundError":
         case "CursorModelUnavailableError":
         case "CursorSandboxUnavailableError":
-        case "CopilotSdkError":
         case "CodexGoalObjectiveTooLongError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
