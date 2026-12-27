@@ -19,6 +19,8 @@ import {
   type ActiveTurnComposerAction,
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
+  isScheduleCommand,
+  scheduleComposerPrompt,
   resolveFreshSessionCommand,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activity-announcement";
@@ -714,7 +716,13 @@ export const Composer = memo(function Composer(props: {
   const savingEdit = useQueuedRunEditSaving(props.threadRef);
   // Resolved once and shared, so the command menu and its hooks don't each subscribe again.
   const picks = useThreadPicks(props.threadRef);
-  const local = useComposerLocalCommands(props.threadRef, props.run !== undefined, picks);
+  const redirectsApproval = (props.run?.approvals.length ?? 0) > 0;
+  const local = useComposerLocalCommands(
+    props.threadRef,
+    props.run !== undefined,
+    picks,
+    redirectsApproval,
+  );
   const { project, cwd } = useComposerWorkspace(props.threadRef, props.run !== undefined, picks);
   // What the draft's `$skill` and `model:` mentions chip as.
   const skillLabels = useMemo(
@@ -1190,7 +1198,6 @@ export const Composer = memo(function Composer(props: {
   const canSendDictation =
     sendOpen && (recording || (transcribing && !dictation.rawAudio)) && !dictation.sendQueued;
   const controls = props.run?.controls;
-  const redirectsApproval = (props.run?.approvals.length ?? 0) > 0;
   // Local commands never queue or steer.
   const draftRunsLocally = composerRunsDraftLocally({
     driver: local.provider?.driver,
@@ -1199,6 +1206,7 @@ export const Composer = memo(function Composer(props: {
     sideChat: props.run !== undefined && props.onSend === undefined && !redirectsApproval,
     usageLimits: local.offersUsageLimits,
     codexFeedback: local.codexFeedback && !redirectsApproval,
+    scheduling: queuedEdit === null && !redirectsApproval,
     fork: local.handlesFork,
     freshSession: props.onSend === undefined && local.offersFreshSession,
     requestPending: redirectsApproval,
@@ -1248,6 +1256,28 @@ export const Composer = memo(function Composer(props: {
       props.onSend === undefined &&
       queuedEdit === null &&
       approvals.length === 0;
+    if (
+      queuedEdit === null &&
+      approvals.length === 0 &&
+      isScheduleCommand(text, local.provider?.driver ?? picks.selection?.instanceId)
+    ) {
+      const result = await scheduleComposerPrompt(
+        appAtomRegistry,
+        serverEnvironment,
+        {
+          text,
+          thread: threadCommand ? local.shell : null,
+          connected,
+          holdsOnlyText:
+            sending.length === 0 && records.length === 0 && sendingReviewCommentIds.size === 0,
+          creationSource: "mobile",
+        },
+        m,
+      );
+      if (result.saved && readComposerDraft(draftKey).text === typed) replaceDraft("");
+      void showAlert(result.message, "");
+      return;
+    }
     if (queuedEdit !== null && parseSideChatCommand(text)) {
       void showAlert(
         "Queued message not updated",

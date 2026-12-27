@@ -9,6 +9,7 @@ import {
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts/server";
+import { msg, type M } from "gt-i18n";
 import * as Atom from "effect/reactivity/Atom";
 
 import { deadlineStore } from "./clock.ts";
@@ -86,14 +87,28 @@ export function getProviderSlashCommandsForSlashMenu(
   skills: ReadonlyArray<ServerProviderSkill>,
   driver: ServerProvider["driver"],
   showSkillsInSlashMenu = true,
+  scheduleMessages?: M,
 ): ReadonlyArray<ServerProviderSlashCommand> {
   const precedence = getProviderClient(driver)?.nativeCommandsShadowSkills;
-  if (precedence === "always" || (precedence === "when-skills-visible" && showSkillsInSlashMenu)) {
-    return slashCommands;
+  const preferNative =
+    precedence === "always" || (precedence === "when-skills-visible" && showSkillsInSlashMenu);
+  let visible = slashCommands;
+  if (!preferNative) {
+    const skillNames = new Set(skills.filter(isProviderSkillUserInvocable).map(skillNameKey));
+    visible = slashCommands.filter((command) => !skillNames.has(skillNameKey(command)));
   }
-
-  const skillNames = new Set(skills.filter(isProviderSkillUserInvocable).map(skillNameKey));
-  return slashCommands.filter((command) => !skillNames.has(skillNameKey(command)));
+  if (driver !== "githubCopilot" || !scheduleMessages) return visible;
+  const repeat = scheduleMessages(msg("Schedule a repeating prompt in T3"));
+  return [
+    ...visible.filter((item) => !["after", "every", "loop"].includes(skillNameKey(item))),
+    {
+      name: "after",
+      description: scheduleMessages(msg("Schedule a one-time prompt in T3")),
+      input: { hint: "30s …" },
+    },
+    { name: "every", description: repeat, input: { hint: "5m …" } },
+    { name: "loop", description: repeat, input: { hint: "5m …" } },
+  ];
 }
 
 export function dedupeSlashMenuItems<

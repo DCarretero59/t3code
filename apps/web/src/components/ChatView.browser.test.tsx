@@ -813,6 +813,61 @@ it("Escape in the empty composer shows Stop as Stopping, like a click", async ()
     .toBeDisabled();
 });
 
+it("a Copilot /loop saves one queued T3 task in this thread without sending a turn", async () => {
+  await page.viewport(1400, 900);
+  const instanceId = ProviderInstanceId.make("work-copilot");
+  const modelSelection = { instanceId, model: "gpt-5.4" };
+  const thread = threadWithHistory("scheduled", 1, modelSelection);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [{ ...CODEX_PROVIDER, instanceId, driver: "githubCopilot" }],
+    settings: { providerInstances: { [instanceId]: { driver: "githubCopilot", enabled: true } } },
+    acceptCommands: true,
+  });
+  const saves: unknown[] = [];
+  const saving = Promise.withResolvers<void>();
+  const saved = Promise.withResolvers<void>();
+  using _save = answerRpc(WS_METHODS.scheduledTasksUpsert, (input, environmentId) => {
+    saves.push({ input, environmentId });
+    saving.resolve();
+    return Effect.promise(() => saved.promise).pipe(Effect.as({}));
+  });
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  await userEvent.click(editor);
+  await insertText("/lo");
+  await userEvent.click(page.getByText("/loop", { exact: true }).last());
+  await insertText("5s status");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText(/Repeats need at least one minute/)).toBeVisible();
+  await expect.element(editor).toHaveTextContent("/loop 5s status");
+  expect(saves).toHaveLength(0);
+  await userEvent.keyboard("{Control>}a{/Control}");
+  await insertText("/loop 5m status");
+  await userEvent.keyboard("{Enter}");
+  await saving.promise;
+  await userEvent.keyboard("{Enter}");
+  saved.resolve();
+  await expect.element(page.getByText(/Task scheduled\. Manage it/)).toBeVisible();
+  await expect.element(editor).not.toHaveTextContent("/loop");
+  expect(saves).toEqual([
+    {
+      environmentId: ENVIRONMENT_ID,
+      input: expect.objectContaining({
+        threadId: thread.id,
+        projectId: PROJECT_ID,
+        prompt: "status",
+        enabled: true,
+        threadMode: "continue",
+        sendMode: "queue",
+        schedule: { type: "interval", everyMs: 300_000 },
+        modelSelection,
+      }),
+    },
+  ]);
+  expect(dispatchedCommands().map((command) => command.type)).not.toContain("message.dispatch");
+});
+
 it("/side sends the draft's attachments and context, and keeps them when it does not start", async () => {
   await page.viewport(1400, 900);
   const thread = threadWithHistory("side-attachments", 1);

@@ -69,6 +69,7 @@ export function useComposerLocalCommands(
   threadRef: ScopedThreadRef,
   hasThread: boolean,
   picks: ReturnType<typeof useThreadPicks>,
+  redirectsApproval: boolean,
 ) {
   const m = useMessages();
   const shell = useAtomValue(
@@ -91,11 +92,9 @@ export function useComposerLocalCommands(
     : NO_SHELL;
   const pending = useAtomValue(pendingAtom);
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
+  const acceptsThreadCommands = canOperate && !editingQueuedMessage;
   const handlesFork =
-    canOperate &&
-    !editingQueuedMessage &&
-    !pending?.approvals.length &&
-    !pending?.userInputs.length;
+    acceptsThreadCommands && !pending?.approvals.length && !pending?.userInputs.length;
   const forkTargetAtom = environmentThreadDetails.latestForkTargetAtom(
     hasThread && handlesFork ? threadRef : null,
   );
@@ -134,10 +133,12 @@ export function useComposerLocalCommands(
               : null;
   return {
     provider,
+    shell,
     modelSelection: picks.selection,
     runtimeMode: picks.runtimeMode,
     sideChatUnavailableReason,
     handlesFork,
+    offersScheduling: hasThread && acceptsThreadCommands && !redirectsApproval,
     forkLatest: forkTarget && !busy ? forkLatest : undefined,
     offersFreshSession:
       hasThread &&

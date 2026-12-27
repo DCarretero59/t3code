@@ -130,6 +130,8 @@ import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
+  isScheduleCommand,
+  scheduleComposerPrompt,
   type ActiveTurnComposerAction,
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -422,7 +424,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       props.serverConfig?.providers ?? [],
       props.serverConfig?.usageLimitSources ?? [],
     );
-  const handlesFork = queuedEdit === null && !props.redirectsApproval;
+  const acceptsThreadCommands = queuedEdit === null && !props.redirectsApproval;
   const draftRunsLocally = composerRunsDraftLocally({
     driver: selectedProviderStatus?.driver,
     text: draftMessage,
@@ -431,7 +433,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     sideChat: !props.redirectsApproval,
     usageLimits: usageLimitsOffered,
     codexFeedback: selectedProviderStatus?.driver === "codex",
-    fork: handlesFork && draftContext === undefined,
+    scheduling: acceptsThreadCommands,
+    fork: acceptsThreadCommands && draftContext === undefined,
     freshSession:
       queuedEdit === null &&
       draftContext === undefined &&
@@ -525,6 +528,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     threadPullRequests: props.selectedThread.pullRequests,
     selectedProviderStatus,
     hasThread: !props.isDraft,
+    offersScheduling: !props.isDraft && acceptsThreadCommands && props.canOperateThread,
     hasCompactableConversation: props.hasCompactableConversation,
     onChangeDraftMessage: props.onChangeDraftMessage,
     offersUsageLimits: usageLimitsOffered,
@@ -799,7 +803,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     }
     const draftAtSend = getComposerDraftSnapshot(composerDraftKey);
     if (
-      handlesFork &&
+      acceptsThreadCommands &&
       draftAtSend.attachments.length === 0 &&
       draftAtSend.context === undefined &&
       isForkComposerCommand(draftAtSend.text)
@@ -837,6 +841,37 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
+    if (
+      acceptsThreadCommands &&
+      isScheduleCommand(
+        draftAtSend.text,
+        selectedProviderStatus?.driver ?? currentModelSelection.instanceId,
+      )
+    ) {
+      const result = await scheduleComposerPrompt(
+        appAtomRegistry,
+        serverEnvironment,
+        {
+          text: draftAtSend.text,
+          thread: props.isDraft ? null : props.selectedThread,
+          connected: props.connectionState === "connected",
+          holdsOnlyText: draftAtSend.attachments.length === 0 && draftAtSend.context === undefined,
+          creationSource: "mobile",
+        },
+        messages,
+      ).finally(() => {
+        inFlightThreadIdsRef.current.delete(threadKey);
+      });
+      if (
+        result.saved &&
+        stillSendable() &&
+        getComposerDraftSnapshot(composerDraftKey).context === undefined
+      ) {
+        setComposerDraftText(composerDraftKey, "");
+      }
+      Dialog.alert(result.message);
+      return;
+    }
     const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {

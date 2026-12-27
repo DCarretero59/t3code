@@ -4,6 +4,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import { mSource } from "gt-i18n";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -98,6 +99,41 @@ describe("getProviderSlashCommandsForSlashMenu", () => {
       ),
     ).toEqual([{ name: "compact" }]);
   });
+
+  it.each([true, false])(
+    "keeps Copilot commands and T3 schedules unique with skills visible = %s",
+    (showSkills) => {
+      const native = ["usage", "context", "env", "list-dirs"];
+      const names = [...native, "after", "every", "loop"];
+      const matching = names.map((name) => ({
+        name: name.toUpperCase(),
+        enabled: true,
+        path: `/${name}/SKILL.md`,
+      }));
+      const commands = getProviderSlashCommandsForSlashMenu(
+        [...native, "LOOP"].map((name) => ({ name })),
+        matching,
+        ProviderDriverKind.make("githubCopilot"),
+        showSkills,
+        mSource,
+      );
+      const items = commands.map((command) => ({ type: "provider-slash-command", command }));
+      const skills = getProviderSkillsForSlashMenu(matching, showSkills).map((skill) => ({
+        type: "skill",
+        skill,
+      }));
+      expect(dedupeSlashMenuItems([...skills, ...items])).toEqual(items);
+      expect(commands.map((command) => command.name)).toEqual(names);
+      expect(commands.at(-1)?.input?.hint).toBe("5m …");
+      for (const provider of ["antigravity", "claudeAgent", "codex"]) {
+        const driver = ProviderDriverKind.make(provider);
+        const offered = [{ name: "usage" }, { name: "compact" }];
+        expect(
+          getProviderSlashCommandsForSlashMenu(offered, matching, driver, showSkills, mSource),
+        ).toEqual(getProviderSlashCommandsForSlashMenu(offered, matching, driver, showSkills));
+      }
+    },
+  );
 
   it.each([
     ["antigravity", "review", false],

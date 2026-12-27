@@ -339,6 +339,7 @@ export function useComposerCommandMenu({
   hasThread,
   hasCompactableConversation,
   offersUsageLimits = false,
+  offersScheduling = false,
   enabled = true,
   onChangeDraftMessage,
   onUsageLimits,
@@ -368,6 +369,7 @@ export function useComposerCommandMenu({
   readonly hasThread: boolean;
   readonly hasCompactableConversation: boolean;
   readonly offersUsageLimits?: boolean;
+  readonly offersScheduling?: boolean;
   readonly enabled?: boolean;
   readonly onChangeDraftMessage: (value: string) => void;
   readonly onUsageLimits?: () => void;
@@ -537,6 +539,8 @@ export function useComposerCommandMenu({
                   resolveProviderSlashCommandsForCwd(selectedProviderStatus, projectCwd),
                   visibleSkills,
                   selectedProviderStatus.driver,
+                  true,
+                  offersScheduling ? messages : undefined,
                 ),
               }
             : null,
