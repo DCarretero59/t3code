@@ -348,6 +348,7 @@ export interface CopilotClientHandle {
   readonly auth: () => Promise<{
     readonly isAuthenticated: boolean;
     readonly login?: string | undefined;
+    readonly host?: string | undefined;
     /** Where the login comes from: `user` is one Copilot saved itself. */
     readonly authType?: Awaited<ReturnType<SdkClient["getAuthStatus"]>>["authType"];
   }>;
@@ -1026,6 +1027,7 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
       return {
         isAuthenticated: auth.isAuthenticated,
         login: auth.login,
+        host: auth.host,
         authType: auth.authType,
       };
     },

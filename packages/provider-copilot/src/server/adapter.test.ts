@@ -12,6 +12,8 @@ import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as HttpClient from "effect/http/HttpClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Deferred from "effect/Deferred";
@@ -22,6 +24,7 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 
+import { CopilotDriver } from "./driver.ts";
 import {
   COPILOT_TEST_LAYER,
   FakeCopilotRuntime,
@@ -198,6 +201,102 @@ describe("copilotProviderModels", () => {
 
 describe("CopilotAdapter", () => {
   it.layer(COPILOT_TEST_LAYER)((it) => {
+    it.effect(
+      "an account switch or a recovered model list invalidates only that instance's GitHub processes",
+      () =>
+        Effect.gen(function* () {
+          const copilot = new FakeCopilotRuntime();
+          let failing = false;
+          let onlyCustom = false;
+          copilot.login = { ...copilot.login, host: "https://first.example.test" };
+          const client = {
+            ...copilot.client,
+            models: async () => {
+              if (failing) throw new Error("Unavailable");
+              const id = onlyCustom ? "custom/example" : "example";
+              return [{ id, name: "Example", capabilities: { limits: {} } }];
+            },
+          };
+          const create = (id: string) =>
+            CopilotDriver.create({
+              instanceId: ProviderInstanceId.make(id),
+              displayName: undefined,
+              environment: [],
+              enabled: true,
+              config: { ...CopilotDriver.defaultConfig(), binaryPath: process.execPath },
+            }).pipe(Effect.provideService(CopilotSdk, { open: () => Effect.succeed(client) }));
+          const primary = yield* create("primary");
+          const other = yield* create("other");
+          const refresh = primary.snapshot.refresh.pipe(
+            Effect.provideService(CopilotSdk, { open: () => Effect.succeed(client) }),
+          );
+          yield* refresh;
+          const watch = Effect.fnUntraced(function* (instance: typeof primary) {
+            const { session } = yield* AdapterHarness.open(instance.orchestrationAdapter, {
+              cwd: CWD,
+              model: "example",
+            });
+            assert.isDefined(session.idleRelease);
+            return session.idleRelease.requested();
+          });
+          assert.equal((yield* primary.snapshot.getSnapshot).auth.email, "octocat");
+          const closed = yield* Effect.scoped(watch(primary));
+          const original = yield* watch(primary);
+          const independent = yield* watch(other);
+          const { session: custom } = yield* AdapterHarness.open(primary.orchestrationAdapter, {
+            cwd: CWD,
+            model: "custom/example",
+          });
+          assert.isDefined(custom.idleRelease);
+          yield* refresh;
+          assert.isFalse(yield* Deferred.isDone(original));
+          copilot.login = { ...copilot.login, login: "hubot" };
+          const switching = yield* Effect.forkChild(refresh);
+          yield* Deferred.await(original);
+          const switched = yield* watch(primary);
+          yield* Fiber.join(switching);
+          assert.isFalse(yield* Deferred.isDone(switched));
+          copilot.login = { ...copilot.login, host: " FIRST.example.test:443/ " };
+          yield* refresh;
+          assert.isFalse(yield* Deferred.isDone(switched));
+          copilot.login = { ...copilot.login, host: undefined };
+          yield* refresh;
+          assert.isFalse(yield* Deferred.isDone(switched));
+          failing = true;
+          copilot.login = { ...copilot.login, host: "second.example.test" };
+          yield* refresh;
+          assert.isTrue(yield* Deferred.isDone(switched));
+          const current = yield* watch(primary);
+          yield* refresh;
+          assert.isFalse(yield* Deferred.isDone(current));
+          failing = false;
+          onlyCustom = true;
+          yield* refresh;
+          assert.isFalse(yield* Deferred.isDone(current));
+          onlyCustom = false;
+          yield* refresh;
+          assert.isTrue(yield* Deferred.isDone(current));
+          const recovered = yield* watch(primary);
+          yield* refresh;
+          assert.isFalse(yield* Deferred.isDone(recovered));
+          assert.isFalse(yield* Deferred.isDone(closed));
+          assert.isFalse(yield* Deferred.isDone(independent));
+          assert.isFalse(yield* Deferred.isDone(custom.idleRelease.requested()));
+          assert.isTrue(
+            yield* Deferred.isDone(
+              custom.idleRelease.requested({ instanceId: primary.instanceId, model: "auto" }),
+            ),
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(ProviderLatestVersions.layer),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("unexpected HTTP")),
+          ),
+        ),
+    );
+
     it.effect("an MCP sign-in holds idle release without blocking a change of access mode", () =>
       Effect.scoped(
         Effect.gen(function* () {

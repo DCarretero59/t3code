@@ -13,7 +13,10 @@ import {
   makeCachedProviderMaintenanceResolution,
   resolveProviderMaintenanceCapabilitiesEffect,
 } from "@t3tools/provider-core/server/maintenanceResolver";
-import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import {
+  DeferringFailedCheck,
+  makeManagedServerProvider,
+} from "@t3tools/provider-core/server/managedProvider";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
@@ -45,6 +48,7 @@ import {
   COPILOT_PROVIDER,
   copilotInstanceEnvironment,
   hasGitHubToken,
+  type CopilotClientHandle,
   type CopilotModel,
 } from "./sdk.ts";
 import {
@@ -56,6 +60,14 @@ import {
 import { copilotUsageReader } from "./usage.ts";
 
 const decodeSettings = Schema.decodeSync(CopilotSettings);
+
+function accountHost(address: string | undefined) {
+  const value = address?.trim();
+  return value ? URL.parse(value.includes("://") ? value : `https://${value}`)?.host : undefined;
+}
+
+const changed = (previous: string | undefined, current: string | undefined) =>
+  previous !== undefined && current !== undefined && previous !== current;
 
 export type CopilotDriverEnv =
   | CopilotAdapterDriverEnv
@@ -123,6 +135,16 @@ export const CopilotDriver: ProviderDriver<CopilotSettings, CopilotDriverEnv, Pa
     );
 
     let models: ReadonlyArray<CopilotModel> = [];
+    let catalogFailed = false;
+    let wasReady = false;
+    let lastAuth: Awaited<ReturnType<CopilotClientHandle["auth"]>> | undefined;
+    let authRevision = 0;
+    const sessions = new Set<() => void>();
+    const invalidate = () => {
+      // Waking a waiter can synchronously register its replacement.
+      const staleSessions = [...sessions];
+      for (const notify of staleSessions) notify();
+    };
     const orchestrationAdapter: ProviderInstance["orchestrationAdapter"] =
       yield* makeLazyProviderAdapter({
         instanceId,
@@ -137,6 +159,10 @@ export const CopilotDriver: ProviderDriver<CopilotSettings, CopilotDriverEnv, Pa
             systemPromptOverride: settings.systemPromptOverride,
             environment: processEnv,
             getModels: () => models,
+            onGitHubChange: (notify) => {
+              sessions.add(notify);
+              return () => sessions.delete(notify);
+            },
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),
           }),
       });
@@ -149,14 +175,58 @@ export const CopilotDriver: ProviderDriver<CopilotSettings, CopilotDriverEnv, Pa
       ),
     });
 
-    const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
-      Effect.ignore,
-      Effect.andThen(checkCopilotProvider(settings, processEnv, probeCwd, host.compatibility)),
-      Effect.map((result) => {
+    const checkProvider = Effect.gen(function* () {
+      const revision = authRevision;
+      yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(Effect.ignore);
+      const result = yield* checkCopilotProvider(
+        settings,
+        processEnv,
+        probeCwd,
+        host.compatibility,
+      );
+      const { status, auth } = result.provider;
+      const deferred =
+        wasReady &&
+        status === "error" &&
+        auth.status !== "unauthenticated" &&
+        (yield* DeferringFailedCheck);
+      if (revision === authRevision && !deferred) {
+        wasReady = status === "ready";
+        const identity = result.identity;
+        const known = identity !== undefined || auth.status === "unauthenticated";
+        const isAuthenticated = identity?.isAuthenticated === true;
+        const login = identity?.login?.trim().toLowerCase() || undefined;
+        const loginHost = accountHost(identity?.host);
+        const authType = identity?.authType;
+        const switched =
+          known &&
+          lastAuth !== undefined &&
+          (isAuthenticated !== lastAuth.isAuthenticated ||
+            (isAuthenticated &&
+              (changed(lastAuth.login, login) ||
+                changed(lastAuth.host, loginHost) ||
+                changed(lastAuth.authType, authType))));
+        if (known) {
+          // An incomplete probe must not erase a known host or attach it to a different account.
+          const previous = switched ? undefined : lastAuth;
+          lastAuth = isAuthenticated
+            ? {
+                isAuthenticated,
+                login: login ?? previous?.login,
+                host: loginHost ?? previous?.host,
+                authType: authType ?? previous?.authType,
+              }
+            : { isAuthenticated };
+        }
+        const recovered = catalogFailed && result.models !== undefined && !result.catalogFailed;
+        if (result.models !== undefined || result.catalogFailed)
+          catalogFailed = result.catalogFailed;
         // An empty answer must not cut the context window of threads already running.
         if (result.models?.length) models = result.models;
-        return stampIdentity(result.provider);
-      }),
+        if (switched || recovered) invalidate();
+      }
+      return stampIdentity(result.provider);
+    }).pipe(
       Effect.provideService(AgentScope, agentScope),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -204,7 +274,13 @@ export const CopilotDriver: ProviderDriver<CopilotSettings, CopilotDriverEnv, Pa
       binaryPath: settings.binaryPath,
       environment: processEnv,
       cwd: probeCwd,
-      onChanged: snapshot.refresh.pipe(Effect.ignore),
+      onChanged: Effect.sync(() => {
+        // Signing in again can replace a credential without changing the account name.
+        authRevision++;
+        lastAuth = undefined;
+        catalogFailed = false;
+        invalidate();
+      }).pipe(Effect.andThen(snapshot.refresh), Effect.ignore),
     });
 
     return {
