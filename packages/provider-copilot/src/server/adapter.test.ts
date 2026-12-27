@@ -2177,6 +2177,38 @@ describe("CopilotAdapter", () => {
       ),
     );
 
+    it.effect("shows /chronicle choices locally and sends a complete search to Copilot", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, thread, harness } = yield* open({});
+          copilot.commands = {
+            chronicle: (input) =>
+              input === "search retry logic"
+                ? { kind: "agent-prompt", prompt: "Find retry logic", displayPrompt: input }
+                : {
+                    kind: "select-subcommand",
+                    command: "chronicle",
+                    title: "Chronicle",
+                    options: [
+                      { name: "search", description: "Search sessions" },
+                      { name: "standup", description: "Report recent work" },
+                    ],
+                  },
+            blame: () => ({ kind: "text", text: "Provide something to blame" }),
+          };
+          const { turn, terminal } = yield* thread.turn("/chronicle typo");
+          assert.equal(terminal.status, "completed");
+          assert.include(harness.assistantText(turn), "- `/chronicle search`");
+          assert.include(harness.assistantText(turn), "Report recent work");
+          const empty = yield* thread.turn("/blame");
+          assert.include(harness.assistantText(empty.turn), "Provide something to blame");
+          assert.notInclude(copilot.session.calls, "send:immediate");
+          const search = yield* thread.turn("/chronicle search retry logic");
+          assert.equal(harness.assistantText(search.turn), "Reply to Find retry logic");
+        }),
+      ),
+    );
+
     it.effect("sends a mentioned skill's instructions with the prompt", () =>
       Effect.scoped(
         Effect.gen(function* () {

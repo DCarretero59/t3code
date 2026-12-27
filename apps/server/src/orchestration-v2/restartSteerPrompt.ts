@@ -11,7 +11,6 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
-import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 
@@ -43,7 +42,7 @@ const promptPartText = (
 const canJoinPrompt = (message: OrchestrationV2ConversationMessage) =>
   message.delegatedCompletion === undefined &&
   message.notification === undefined &&
-  !isSlashCommand(message) &&
+  !isSlashCommandMessage(message) &&
   !isProviderCommand(message);
 
 /** Adds the queued steers waiting for `run` to its first prompt, in order, while they fit. */

@@ -3,7 +3,7 @@ import * as NodeVM from "node:vm";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderSessionId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderSessionId, ScheduledTaskId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Duration from "effect/Duration";
@@ -79,6 +79,51 @@ describe("Spec: Provider turn startup", () => {
       }),
     );
   });
+
+  it.effect.each([
+    { createdBy: "agent", creationSource: "mcp" },
+    { createdBy: "user", creationSource: "web", scheduledTaskId: ScheduledTaskId.make("daily") },
+  ] as const)("retries an unsent slash command with its original source %o", (source) => {
+    const thread = Thread.ref("retry-command");
+    return story(
+      Story.when(Thread.create(thread)),
+      Story.when(Thread.send(thread, "/blame retry", source)),
+      Story.turnStarts(thread, /\/blame retry/),
+      Story.emit(Provider.turnInterrupted(thread, { promptDropped: true })),
+      Story.when(Thread.continue(thread)),
+      Story.call(Provider.startTurn, { threadId: thread, text: /\/blame retry/, ...source }),
+      Story.succeed(Provider.startTurn),
+      Story.emit(Provider.turnRunning(thread)),
+    );
+  });
+
+  it.effect.each([true, false])(
+    "delivers attached commands separately during startup (command first = %s)",
+    (first) => {
+      const thread = Thread.ref("attached-command");
+      const command = first ? "/chronicle typo" : "/blame retry";
+      const request = "Review the change";
+      const attachment = {
+        attachments: [
+          { type: "file", id: "doc", name: "doc.txt", mimeType: "text/plain", sizeBytes: 1 },
+        ],
+      } as const;
+      const opening = first ? command : request;
+      const steer = first ? request : command;
+      return story(
+        Story.when(Thread.create(thread)),
+        Story.when(
+          Thread.send(thread, opening, first ? attachment : {}),
+          Thread.steer(thread, steer, first ? {} : attachment),
+        ),
+        Story.turnStarts(thread, opening),
+        Story.call(Provider.steerTurn, { threadId: thread, text: steer }),
+        Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.turnStarts(thread, steer),
+      );
+    },
+  );
 
   it.effect("uses the new steering instruction when a manual continuation is restarted", () => {
     const thread = Thread.ref("steered-continuation");

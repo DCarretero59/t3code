@@ -3928,6 +3928,8 @@ export const layer: Layer.Layer<
               Effect.orElseSucceed(() => alone),
             )
           : alone;
+      // Retrying an undelivered command must not give it the identity of whoever pressed Resume.
+      const author = slashCommand ? providerMessage : message;
       const launch = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -3995,14 +3997,12 @@ export const layer: Layer.Layer<
           text: prompt.promptText,
           attachments: prompt.attachments,
           ...(carriedSteerMessageIds.length === 0 ? {} : { carriedSteerMessageIds }),
-          createdBy: message.createdBy,
-          creationSource: message.creationSource,
-          ...(message.scheduledTaskId === undefined
+          createdBy: author.createdBy,
+          creationSource: author.creationSource,
+          ...(author.scheduledTaskId === undefined
             ? {}
-            : { scheduledTaskId: message.scheduledTaskId }),
-          ...(message.senderThreadId === undefined
-            ? {}
-            : { senderThreadId: message.senderThreadId }),
+            : { scheduledTaskId: author.scheduledTaskId }),
+          ...(author.senderThreadId === undefined ? {} : { senderThreadId: author.senderThreadId }),
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,

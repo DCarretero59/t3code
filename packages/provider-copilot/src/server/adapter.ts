@@ -593,19 +593,27 @@ function knownCommand(known: ReadonlyArray<string>, name: string): string | unde
 }
 
 const SUPPRESS_INIT = /^\s*\/init\s+suppress\s*$/iu;
+const SLASH_COMMAND = /^\s*\/(\S+)(?:\s+([\s\S]*))?$/u;
 
-function sessionCommand(message: ProviderAdapter.ProviderAdapterTurnMessage) {
-  if (
-    message.createdBy !== "user" ||
-    (message.creationSource !== "web" && message.creationSource !== "mobile") ||
-    message.scheduledTaskId !== undefined
-  ) {
-    return undefined;
-  }
+const isDirectUserMessage = (
+  message: Omit<ProviderAdapter.ProviderAdapterTurnMessage, "messageId">,
+) =>
+  message.createdBy === "user" &&
+  (message.creationSource === "web" || message.creationSource === "mobile") &&
+  message.scheduledTaskId === undefined;
+
+function sessionCommand(
+  message: Omit<ProviderAdapter.ProviderAdapterTurnMessage, "messageId">,
+  command = SLASH_COMMAND.exec(message.text),
+) {
+  if (command === null || !isDirectUserMessage(message)) return undefined;
   if (SUPPRESS_INIT.test(message.text)) return "init";
-  if (message.attachments.length > 0) return undefined;
-  const text = message.text.trim().toLowerCase();
-  return COPILOT_SESSION_COMMANDS.find(({ name }) => text === `/${name}`)?.name;
+  const name = command[1]?.toLowerCase();
+  return COPILOT_SESSION_COMMANDS.find(
+    (entry) =>
+      entry.name === name &&
+      ("input" in entry || (!command[2] && message.attachments.length === 0)),
+  )?.name;
 }
 
 const failedCommand = (message: string) => ({
@@ -619,12 +627,12 @@ const expandCommands = Effect.fnUntraced(function* (
   offerPrompt: Effect.Effect<void, ProviderAdapter.ProviderAdapterTurnStartError>,
 ) {
   const { text } = message;
-  const command = /^\s*\/(\S+)(?:\s+([\s\S]*))?$/u.exec(text);
+  const command = SLASH_COMMAND.exec(text);
   const mentioned = new Set(
     Array.from(text.matchAll(SKILL_MENTION_PATTERN), (match) => match[2] ?? ""),
   );
   if (command === null && mentioned.size === 0) return undefined;
-  const local = sessionCommand(message);
+  const local = sessionCommand(message, command);
   // A replay must not reach the mutating subcommand through ordinary /init expansion.
   if (local === undefined && SUPPRESS_INIT.test(text)) return undefined;
   const listed = yield* Effect.result(copilotCall("commands.list", () => session.listCommands()));
@@ -666,6 +674,17 @@ const expandCommands = Effect.fnUntraced(function* (
       case "text":
       case "completed":
         return result;
+      case "select-subcommand":
+        return {
+          kind: "text" as const,
+          markdown: true,
+          text: [
+            result.title,
+            ...result.options.map(
+              ({ name, description }) => `- \`/${result.command} ${name}\` ${description}`,
+            ),
+          ].join("\n"),
+        };
       default:
         return failedCommand(`/${invoked} works only in Copilot's own CLI.`);
     }
